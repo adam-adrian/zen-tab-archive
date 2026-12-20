@@ -21,15 +21,19 @@ import {
 
 // --- Pure logic tests --------------------------------------------------------
 
-test("parseDuration handles presets, decimals, never, and invalid inputs", () => {
+test("parseDuration handles presets, decimals, numbers, never/none, and invalid inputs", () => {
   assert.equal(parseDuration("30m"), 30 * MS.m);
   assert.equal(parseDuration("12h"), 12 * MS.h);
   assert.equal(parseDuration("1.5h"), 90 * MS.m);
   assert.equal(parseDuration("7d"), 7 * MS.d);
   assert.equal(parseDuration("2w"), 2 * MS.w);
   assert.equal(parseDuration(" 45D "), 45 * MS.d);
+  assert.equal(parseDuration(120_000), 120_000);
+  assert.equal(parseDuration(0), null);
+  assert.equal(parseDuration(-1000), undefined);
   assert.equal(parseDuration("never"), null);
   assert.equal(parseDuration("off"), null);
+  assert.equal(parseDuration("none"), null);
   assert.equal(parseDuration("0"), null);
   assert.equal(parseDuration(""), undefined);
   assert.equal(parseDuration("-5h"), undefined);
@@ -68,9 +72,9 @@ test("resolveDurationMs resolves presets, custom strings, never, and min clampin
   );
 });
 
-test("validEntry and byArchivedAtDesc validate and order entries", () => {
+test("validEntry and byArchivedAtDesc validate and order entries including ties", () => {
   const valid = {
-    id: "abc-1",
+    id: "abc-b",
     url: "https://example.com",
     title: "Example",
     archivedAt: 2000,
@@ -84,11 +88,12 @@ test("validEntry and byArchivedAtDesc validate and order entries", () => {
   assert.equal(validEntry({ ...valid, archivedAt: NaN }), false);
 
   const older = { ...valid, id: "abc-0", archivedAt: 1000 };
-  const newer = { ...valid, id: "abc-2", archivedAt: 3000 };
-  const sorted = [older, valid, newer].sort(byArchivedAtDesc);
+  const tieA = { ...valid, id: "abc-a", archivedAt: 2000 };
+  const newer = { ...valid, id: "abc-z", archivedAt: 3000 };
+  const sorted = [older, valid, tieA, newer].sort(byArchivedAtDesc);
   assert.deepEqual(
     sorted.map(e => e.id),
-    ["abc-2", "abc-1", "abc-0"]
+    ["abc-z", "abc-a", "abc-b", "abc-0"]
   );
 });
 
@@ -150,11 +155,22 @@ function makeTabDesc(overrides = {}) {
   };
 }
 
-test("isTabEligibleForAutoArchive enforces all Arc-style exclusions", () => {
+test("isTabEligibleForAutoArchive enforces exclusions and exact threshold boundary", () => {
   const now = 1_700_000_000_000;
   const opts = { now, thresholdMs: 12 * MS.h, skipAudible: true };
 
   assert.equal(isTabEligibleForAutoArchive(makeTabDesc(), opts), true);
+  assert.equal(
+    isTabEligibleForAutoArchive(makeTabDesc({ lastAccessed: now - 12 * MS.h }), opts),
+    true
+  );
+  assert.equal(
+    isTabEligibleForAutoArchive(makeTabDesc({ lastAccessed: now - 12 * MS.h + 1 }), opts),
+    false
+  );
+  assert.equal(isTabEligibleForAutoArchive(makeTabDesc({ isConnected: false }), opts), false);
+  assert.equal(isTabEligibleForAutoArchive(makeTabDesc({ closing: true }), opts), false);
+  assert.equal(isTabEligibleForAutoArchive(makeTabDesc({ hasBrowser: false }), opts), false);
   assert.equal(isTabEligibleForAutoArchive(makeTabDesc({ selected: true }), opts), false);
   assert.equal(isTabEligibleForAutoArchive(makeTabDesc({ pinned: true }), opts), false);
   assert.equal(isTabEligibleForAutoArchive(makeTabDesc({ isEssential: true }), opts), false);
@@ -167,12 +183,7 @@ test("isTabEligibleForAutoArchive enforces all Arc-style exclusions", () => {
   assert.equal(isTabEligibleForAutoArchive(makeTabDesc({ isPrivate: true }), opts), false);
   assert.equal(isTabEligibleForAutoArchive(makeTabDesc({ url: "about:newtab" }), opts), false);
   assert.equal(isTabEligibleForAutoArchive(makeTabDesc({ lastAccessed: 0 }), opts), false);
-  assert.equal(
-    isTabEligibleForAutoArchive(makeTabDesc({ lastAccessed: now - 11 * MS.h }), opts),
-    false
-  );
 
-  // Audio / PiP respects skipAudible preference
   assert.equal(isTabEligibleForAutoArchive(makeTabDesc({ soundPlaying: true }), opts), false);
   assert.equal(isTabEligibleForAutoArchive(makeTabDesc({ pictureInPicture: true }), opts), false);
   assert.equal(
@@ -184,19 +195,20 @@ test("isTabEligibleForAutoArchive enforces all Arc-style exclusions", () => {
   );
 });
 
-test("selectAutoArchiveCandidates handles Arc-style split views atomically", () => {
+test("selectAutoArchiveCandidates handles Arc-style split views atomically including numeric IDs", () => {
   const now = 1_700_000_000_000;
   const opts = { now, thresholdMs: 12 * MS.h, skipAudible: true };
 
   const descriptors = [
-    // Standalone idle tab -> archive
     makeTabDesc({ id: "solo-idle", lastAccessed: now - 15 * MS.h }),
-    // Standalone active tab -> skip
     makeTabDesc({ id: "solo-recent", lastAccessed: now - 2 * MS.h }),
-    // Split group 1: one tab is idle, the other was recently accessed -> skip BOTH
+    // Split group 0 (numeric falsy ID) with one pinned tab -> skip BOTH
+    makeTabDesc({ id: "split0-a", splitGroupId: 0, lastAccessed: now - 20 * MS.h }),
+    makeTabDesc({ id: "split0-b", splitGroupId: 0, lastAccessed: now - 20 * MS.h, pinned: true }),
+    // Split group 1: one recently accessed -> skip BOTH
     makeTabDesc({ id: "split1-a", splitGroupId: "g1", lastAccessed: now - 20 * MS.h }),
     makeTabDesc({ id: "split1-b", splitGroupId: "g1", lastAccessed: now - 1 * MS.h }),
-    // Split group 2: one tab is playing audio -> skip BOTH
+    // Split group 2: one playing audio -> skip BOTH
     makeTabDesc({ id: "split2-a", splitGroupId: "g2", lastAccessed: now - 20 * MS.h }),
     makeTabDesc({
       id: "split2-b",
@@ -204,32 +216,50 @@ test("selectAutoArchiveCandidates handles Arc-style split views atomically", () 
       lastAccessed: now - 20 * MS.h,
       soundPlaying: true,
     }),
-    // Split group 3: ALL tabs are idle & eligible -> archive BOTH
-    makeTabDesc({ id: "split3-a", splitGroupId: "g3", lastAccessed: now - 14 * MS.h }),
-    makeTabDesc({ id: "split3-b", splitGroupId: "g3", lastAccessed: now - 13 * MS.h }),
+    // Split group 3: one selected -> skip BOTH
+    makeTabDesc({ id: "split3-a", splitGroupId: "g3", lastAccessed: now - 20 * MS.h }),
+    makeTabDesc({
+      id: "split3-b",
+      splitGroupId: "g3",
+      lastAccessed: now - 20 * MS.h,
+      selected: true,
+    }),
+    // Split group 4: ALL tabs idle & eligible -> archive BOTH
+    makeTabDesc({ id: "split4-a", splitGroupId: "g4", lastAccessed: now - 14 * MS.h }),
+    makeTabDesc({ id: "split4-b", splitGroupId: "g4", lastAccessed: now - 13 * MS.h }),
   ];
 
   const picked = selectAutoArchiveCandidates(descriptors, opts);
   assert.deepEqual(
     picked.map(d => d.id),
-    ["solo-idle", "split3-a", "split3-b"]
+    ["solo-idle", "split4-a", "split4-b"]
   );
 });
 
-// --- TabArchiveStore (.sys.mjs) integration tests with mocked Mozilla APIs ---
+// --- Helper harness for TabArchive.sys.mjs integration tests -----------------
 
-test("TabArchive.sys.mjs persists, prunes, respects remove-on-restore, and sweeps without deadlock", async () => {
+async function createStoreHarness(initialPrefs = {}) {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "zen-tab-archive-test-"));
   const prefs = new Map([
     ["zen.tab-archive.enabled", true],
     ["zen.tab-archive.archive-after", "12h"],
+    ["zen.tab-archive.custom-archive-after", "12h"],
     ["zen.tab-archive.retention", "30d"],
+    ["zen.tab-archive.custom-retention", "30d"],
     ["zen.tab-archive.remove-on-restore", true],
     ["zen.tab-archive.skip-audible", true],
     ["zen.tab-archive.select-on-restore", true],
     ["zen.tab-archive.show-auto-toast", true],
+    ...Object.entries(initialPrefs),
   ]);
+
   const notifications = [];
+  const timers = [];
+  const obsObservers = [];
+  const prefObservers = [];
+  const shutdownBlockers = [];
+  let failNextWrite = false;
+  let topWindow = null;
 
   globalThis.PathUtils = {
     profileDir: tmpDir,
@@ -249,6 +279,10 @@ test("TabArchive.sys.mjs persists, prunes, respects remove-on-restore, and sweep
       }
     },
     async writeJSON(filePath, data, { tmpPath } = {}) {
+      if (failNextWrite) {
+        failNextWrite = false;
+        throw new Error("Simulated disk write failure");
+      }
       const target = tmpPath || filePath;
       await fs.writeFile(target, JSON.stringify(data), "utf8");
       if (tmpPath) {
@@ -258,8 +292,15 @@ test("TabArchive.sys.mjs persists, prunes, respects remove-on-restore, and sweep
   };
   globalThis.ChromeUtils = {
     defineESModuleGetters(obj) {
-      obj.BrowserWindowTracker = { getTopWindow: () => null };
-      obj.PrivateBrowsingUtils = { isWindowPrivate: () => false };
+      obj.AsyncShutdown = {
+        profileBeforeChange: {
+          addBlocker(name, fn) {
+            shutdownBlockers.push({ name, fn });
+          },
+        },
+      };
+      obj.BrowserWindowTracker = { getTopWindow: () => topWindow };
+      obj.PrivateBrowsingUtils = { isWindowPrivate: win => !!win?.isPrivate };
     },
   };
   globalThis.Ci = {
@@ -268,10 +309,23 @@ test("TabArchive.sys.mjs persists, prunes, respects remove-on-restore, and sweep
   globalThis.Cc = {
     "@mozilla.org/timer;1": {
       createInstance() {
-        return {
-          initWithCallback() {},
-          cancel() {},
+        const timer = {
+          callback: null,
+          delay: null,
+          type: null,
+          cancelled: 0,
+          initWithCallback(cb, delay, type) {
+            this.callback = cb;
+            this.delay = delay;
+            this.type = type;
+          },
+          cancel() {
+            this.cancelled++;
+            this.callback = null;
+          },
         };
+        timers.push(timer);
+        return timer;
       },
     },
   };
@@ -284,63 +338,91 @@ test("TabArchive.sys.mjs persists, prunes, respects remove-on-restore, and sweep
   globalThis.L10nFileSource = class {};
   globalThis.Services = {
     obs: {
-      addObserver() {},
-      removeObserver() {},
+      addObserver(obs, topic) {
+        obsObservers.push({ obs, topic });
+      },
+      removeObserver(obs, topic) {
+        const idx = obsObservers.findIndex(item => item.obs === obs && item.topic === topic);
+        if (idx >= 0) {
+          obsObservers.splice(idx, 1);
+        }
+      },
       notifyObservers(_subj, topic) {
         notifications.push(topic);
       },
     },
     prefs: {
-      addObserver() {},
-      removeObserver() {},
+      addObserver(branch, obs) {
+        prefObservers.push({ branch, obs });
+      },
+      removeObserver(branch, obs) {
+        const idx = prefObservers.findIndex(item => item.branch === branch && item.obs === obs);
+        if (idx >= 0) {
+          prefObservers.splice(idx, 1);
+        }
+      },
       getBoolPref: (k, fb) => (prefs.has(k) ? Boolean(prefs.get(k)) : fb),
       getStringPref: (k, fb) => (prefs.has(k) ? String(prefs.get(k)) : fb),
     },
   };
 
-  try {
-    const { TabArchive } = await import(
-      `../src/resources/zen-tab-archive/TabArchive.sys.mjs?test=${Date.now()}`
-    );
+  const mod = await import(
+    `../src/resources/zen-tab-archive/TabArchive.sys.mjs?test=${Date.now()}-${Math.random()}`
+  );
 
+  return {
+    TabArchive: mod.TabArchive,
+    tmpDir,
+    archivePath: path.join(tmpDir, "zen-tab-archive.json"),
+    prefs,
+    notifications,
+    timers,
+    obsObservers,
+    prefObservers,
+    shutdownBlockers,
+    setFailNextWrite: v => {
+      failNextWrite = v;
+    },
+    setTopWindow: w => {
+      topWindow = w;
+    },
+    cleanup: () => fs.rm(tmpDir, { recursive: true, force: true }),
+  };
+}
+
+function makeEntry(id, overrides = {}) {
+  return {
+    id,
+    url: `https://example.com/${id}`,
+    title: `Title ${id}`,
+    archivedAt: Date.now(),
+    reason: "auto",
+    state: { entries: [{ url: `https://example.com/${id}` }], index: 1 },
+    ...overrides,
+  };
+}
+
+// --- TabArchive.sys.mjs integration tests ------------------------------------
+
+test("TabArchive persists, prunes, respects remove-on-restore, and sweeps without deadlock", async () => {
+  const h = await createStoreHarness();
+  try {
+    const { TabArchive, prefs, archivePath, notifications } = h;
     await TabArchive.load();
     assert.equal(TabArchive.entries.length, 0);
 
     const now = Date.now();
-    const entry1 = {
-      id: "e1",
-      url: "https://example.com/1",
-      title: "One",
-      archivedAt: now - 2 * MS.h,
-      reason: "auto",
-      state: { entries: [{ url: "https://example.com/1" }], index: 1 },
-    };
-    const entry2 = {
-      id: "e2",
-      url: "https://example.com/2",
-      title: "Two",
-      archivedAt: now - 1 * MS.h,
-      reason: "manual",
-      state: { entries: [{ url: "https://example.com/2" }], index: 1 },
-    };
-    const expired = {
-      id: "e-old",
-      url: "https://example.com/old",
-      title: "Old",
-      archivedAt: now - 40 * MS.d,
-      reason: "auto",
-      state: { entries: [{ url: "https://example.com/old" }], index: 1 },
-    };
+    const entry1 = makeEntry("e1", { archivedAt: now - 2 * MS.h });
+    const entry2 = makeEntry("e2", { archivedAt: now - 1 * MS.h, reason: "manual" });
+    const expired = makeEntry("e-old", { archivedAt: now - 40 * MS.d });
 
-    // Adding automatically prunes expired entries under 30d retention
     await TabArchive.add([entry1, entry2, expired]);
     assert.deepEqual(
       TabArchive.entries.map(e => e.id),
       ["e2", "e1"]
     );
 
-    // File was written to disk
-    const saved = JSON.parse(await fs.readFile(path.join(tmpDir, "zen-tab-archive.json"), "utf8"));
+    const saved = JSON.parse(await fs.readFile(archivePath, "utf8"));
     assert.equal(saved.version, 1);
     assert.equal(saved.entries.length, 2);
 
@@ -348,45 +430,216 @@ test("TabArchive.sys.mjs persists, prunes, respects remove-on-restore, and sweep
     const fakeWin = { closed: false };
     TabArchive.registerWindow(fakeWin, {
       async scanAndArchive() {
-        const swept = {
-          id: "e-swept",
-          url: "https://example.com/swept",
-          title: "Swept",
-          archivedAt: Date.now(),
-          reason: "auto",
-          state: { entries: [{ url: "https://example.com/swept" }], index: 1 },
-        };
-        // Verify calling TabArchive.add inside scanAndArchive does NOT deadlock!
+        const swept = makeEntry("e-swept");
         await TabArchive.add([swept]);
         return [swept];
       },
       async restoreEntries(entries, opts) {
         restoredLog.push({ ids: entries.map(e => e.id), opts });
+        return entries;
       },
     });
     TabArchive.startupDone();
 
-    // Auto-archive sweep succeeds cleanly without deadlocking the queue
     const sweptCount = await TabArchive.runAutoArchiveSweep();
     assert.equal(sweptCount, 1);
-    assert.equal(TabArchive.get("e-swept")?.url, "https://example.com/swept");
+    assert.equal(TabArchive.get("e-swept")?.url, "https://example.com/e-swept");
 
-    // Restore with remove-on-restore = true removes the entry
-    await TabArchive.restore(["e1"], { window: fakeWin });
+    // Restore with remove-on-restore = true removes entry
+    await TabArchive.restore(["e1"], { window: fakeWin, selectedId: "e1" });
     assert.equal(TabArchive.get("e1"), null);
-    assert.equal(restoredLog.at(-1).ids[0], "e1");
+    assert.equal(restoredLog.at(-1).opts.selectedId, "e1");
 
-    // Restore with remove-on-restore = false keeps the entry in archive
+    // Restore with remove-on-restore = false keeps entry
     prefs.set("zen.tab-archive.remove-on-restore", false);
     await TabArchive.restore(["e2"], { window: fakeWin });
     assert.ok(TabArchive.get("e2"));
 
-    // Clear returns previous entries (for Undo)
     const cleared = await TabArchive.clear();
     assert.equal(cleared.length, 2);
     assert.equal(TabArchive.entries.length, 0);
     assert.ok(notifications.includes("zen-tab-archive-changed"));
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await h.cleanup();
+  }
+});
+
+test("TabArchive rejects corrupt/future files without overwriting and recovers once fixed", async () => {
+  const h = await createStoreHarness();
+  try {
+    const { TabArchive, archivePath } = h;
+    await fs.writeFile(archivePath, "{ not valid json", "utf8");
+    await assert.rejects(() => TabArchive.load());
+    assert.equal(await fs.readFile(archivePath, "utf8"), "{ not valid json");
+
+    await fs.writeFile(archivePath, JSON.stringify({ version: 99, entries: [] }), "utf8");
+    await assert.rejects(() => TabArchive.load(), /Invalid or unsupported/);
+
+    // Once valid again, load() succeeds because #loaded was reset
+    const valid = makeEntry("recovered");
+    await fs.writeFile(archivePath, JSON.stringify({ version: 1, entries: [valid] }), "utf8");
+    await TabArchive.load();
+    assert.deepEqual(
+      TabArchive.entries.map(e => e.id),
+      ["recovered"]
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("TabArchive enforces rollback on write failure, partial restore safety, and dirty retry", async () => {
+  const h = await createStoreHarness();
+  try {
+    const { TabArchive, archivePath, setFailNextWrite, shutdownBlockers } = h;
+    const e1 = makeEntry("e1");
+    const e2 = makeEntry("e2");
+    await TabArchive.add([e1, e2]);
+
+    // Duplicate & invalid entries rejected without changing state
+    await assert.rejects(() => TabArchive.add([e1]), /Invalid or duplicate/);
+    await assert.rejects(() => TabArchive.add([{ id: "", url: "x", archivedAt: 1, state: {} }]));
+    assert.equal(TabArchive.entries.length, 2);
+
+    // Write failure during add() leaves in-memory state unchanged
+    setFailNextWrite(true);
+    await assert.rejects(() => TabArchive.add([makeEntry("e3")]), /Simulated disk write failure/);
+    assert.equal(TabArchive.get("e3"), null);
+    assert.equal(TabArchive.entries.length, 2);
+
+    // Restoring with no open normal window throws and preserves entries
+    await assert.rejects(() => TabArchive.restore(["e1"]), /No available browser window/);
+    assert.ok(TabArchive.get("e1"));
+
+    // Partial restore failure: only e1 succeeds, e2 fails -> ONLY e1 is removed!
+    const fakeWin = { closed: false };
+    TabArchive.registerWindow(fakeWin, {
+      async restoreEntries(entries) {
+        return entries.filter(e => e.id === "e1");
+      },
+    });
+    const restored = await TabArchive.restore(["e1", "e2"], { window: fakeWin });
+    assert.deepEqual(
+      restored.map(e => e.id),
+      ["e1"]
+    );
+    assert.equal(TabArchive.get("e1"), null);
+    assert.ok(TabArchive.get("e2"));
+
+    // Write failure during restore sets #dirty, which shutdown blocker flushes to disk
+    TabArchive.registerWindow(fakeWin, {
+      async restoreEntries(entries) {
+        return entries;
+      },
+    });
+    setFailNextWrite(true);
+    await TabArchive.restore(["e2"], { window: fakeWin });
+    assert.equal(TabArchive.entries.length, 0);
+    // Disk still had e2 before flush
+    const beforeFlush = JSON.parse(await fs.readFile(archivePath, "utf8"));
+    assert.equal(beforeFlush.entries.length, 1);
+    assert.equal(shutdownBlockers.length, 1);
+    await shutdownBlockers[0].fn();
+    const afterFlush = JSON.parse(await fs.readFile(archivePath, "utf8"));
+    assert.equal(afterFlush.entries.length, 0);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("TabArchive custom dropdown guard prevents premature prune/sweep, force sweep works, multi-window isolated", async () => {
+  const h = await createStoreHarness({
+    "zen.tab-archive.retention": "365d",
+    "zen.tab-archive.custom-retention": "30d",
+    "zen.tab-archive.archive-after": "7d",
+    "zen.tab-archive.custom-archive-after": "12h",
+  });
+  try {
+    const { TabArchive, prefs, timers, obsObservers, prefObservers, setTopWindow } = h;
+    const now = Date.now();
+    // 60-day-old entry is valid under 365d retention, would be deleted if 30d ran prematurely
+    await TabArchive.add([makeEntry("old-60d", { archivedAt: now - 60 * MS.d })]);
+    assert.ok(TabArchive.get("old-60d"));
+
+    let win1Sweeps = 0;
+    let win2Sweeps = 0;
+    const win1 = { closed: false };
+    const win2 = { closed: false };
+    const privateWin = { closed: false, isPrivate: true };
+
+    TabArchive.registerWindow(privateWin, {
+      scanAndArchive() {
+        throw new Error("Private window should never be registered");
+      },
+    });
+    TabArchive.registerWindow(win1, {
+      async scanAndArchive() {
+        win1Sweeps++;
+        throw new Error("Window 1 boom");
+      },
+      async restoreEntries(entries) {
+        return entries;
+      },
+    });
+    TabArchive.registerWindow(win2, {
+      async scanAndArchive() {
+        win2Sweeps++;
+        return [makeEntry("from-win2")];
+      },
+      async restoreEntries(entries) {
+        return entries;
+      },
+    });
+    TabArchive.startupDone();
+
+    // Switching retention dropdown to "custom" must NOT prune 60d entry with stale default 30d!
+    prefs.set("zen.tab-archive.retention", "custom");
+    TabArchive.observe(null, "nsPref:changed", "zen.tab-archive.retention");
+    await TabArchive.load();
+    assert.ok(TabArchive.get("old-60d"));
+
+    // Updating custom-retention to "45d" DOES prune the 60d entry
+    prefs.set("zen.tab-archive.custom-retention", "45d");
+    TabArchive.observe(null, "nsPref:changed", "zen.tab-archive.custom-retention");
+    await TabArchive.prune();
+    assert.equal(TabArchive.get("old-60d"), null);
+
+    // Switching archive-after dropdown to "custom" reschedules timer WITHOUT sweeping immediately
+    prefs.set("zen.tab-archive.archive-after", "custom");
+    TabArchive.observe(null, "nsPref:changed", "zen.tab-archive.archive-after");
+    assert.equal(win2Sweeps, 0);
+
+    // Timer interval clamps to 30s..5m
+    prefs.set("zen.tab-archive.custom-archive-after", "1m");
+    TabArchive.observe(null, "nsPref:changed", "zen.tab-archive.custom-archive-after");
+    // Wait for async sweep triggered by custom-archive-after
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(timers[0].delay, 30_000);
+    // Win1 threw, Win2 still succeeded
+    assert.equal(win1Sweeps, 1);
+    assert.equal(win2Sweeps, 1);
+
+    // Force sweep runs even when auto-archive is disabled
+    prefs.set("zen.tab-archive.enabled", false);
+    assert.equal(await TabArchive.runAutoArchiveSweep(), 0);
+    assert.equal(await TabArchive.runAutoArchiveSweep({ force: true }), 1);
+
+    // #pickWindow falls back from closed preferred window to topWindow
+    await TabArchive.add([makeEntry("fallback-test")]);
+    win1.closed = true;
+    setTopWindow(win2);
+    const restored = await TabArchive.restore(["fallback-test"], { window: win1 });
+    assert.equal(restored.length, 1);
+
+    TabArchive.unregisterWindow(win1);
+    TabArchive.unregisterWindow(win2);
+
+    // quit-application-granted cleans up observers & cancels timers
+    TabArchive.observe(null, "quit-application-granted", "");
+    assert.equal(obsObservers.length, 0);
+    assert.equal(prefObservers.length, 0);
+    assert.ok(timers[0].cancelled > 0);
+  } finally {
+    await h.cleanup();
   }
 });

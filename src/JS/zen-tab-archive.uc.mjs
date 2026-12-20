@@ -36,9 +36,11 @@ const HTML_NS = "http://www.w3.org/1999/xhtml";
 
 const isPrivate = lazy.PrivateBrowsingUtils.isWindowPrivate(window);
 
-// Fallback activity timestamps for tabs whose tab.lastAccessed is 0/unset after restart.
+// Fallback activity timestamps for tabs whose tab.lastAccessed is 0/unset or just restored.
 const fallbackAccessTime = new WeakMap();
 const archivingTabs = new WeakSet();
+const splitGroupKeys = new WeakMap();
+let nextSplitGroupKey = 0;
 
 // --- Helpers -----------------------------------------------------------------
 
@@ -187,7 +189,8 @@ function fallbackHistoryEntry(url, title, userContextId = 0) {
   } catch {
     return null;
   }
-  if (uri.scheme !== "http" && uri.scheme !== "https" && !SAFE_ABOUT_PAGES.has(url)) {
+  const baseAbout = uri.spec.split(/[?#]/, 1)[0].toLowerCase();
+  if (uri.scheme !== "http" && uri.scheme !== "https" && !SAFE_ABOUT_PAGES.has(baseAbout)) {
     return null;
   }
   let triggeringPrincipal_base64;
@@ -316,62 +319,141 @@ function ensureHistory(state, url, title) {
   state.index = 1;
 }
 
-function getSplitGroupId(tab) {
-  if (tab.group?.hasAttribute("split-view-group")) {
-    return tab.group.id || tab.getAttribute("zen-split-id") || "split-dom-group";
+function uniqueObjectKey(obj, prefix) {
+  if (!splitGroupKeys.has(obj)) {
+    splitGroupKeys.set(obj, `${prefix}-${++nextSplitGroupKey}`);
   }
-  if (tab.splitView && Array.isArray(window.gZenViewSplitter?._data)) {
-    const idx = window.gZenViewSplitter._data.findIndex(group => group?.tabs?.includes(tab));
-    if (idx >= 0) {
-      return `split-view-${idx}`;
+  return splitGroupKeys.get(obj);
+}
+
+function getSplitGroupId(tab) {
+  if (Array.isArray(window.gZenViewSplitter?._data)) {
+    const group = window.gZenViewSplitter._data.find(g => g?.tabs?.includes(tab));
+    if (group) {
+      return group.groupId !== undefined && group.groupId !== null
+        ? `split-data-${group.groupId}`
+        : uniqueObjectKey(group, "split-data");
     }
+  }
+  if (tab.group?.hasAttribute("split-view-group")) {
+    return tab.group.id ? `split-dom-${tab.group.id}` : uniqueObjectKey(tab.group, "split-dom");
   }
   return null;
 }
 
 function getEffectiveLastAccessed(tab, now) {
   const raw = tab.lastAccessed;
+  const recorded = fallbackAccessTime.get(tab) ?? 0;
   if (Number.isFinite(raw) && raw > 0) {
-    return raw;
+    return Math.max(raw, recorded);
   }
-  if (!fallbackAccessTime.has(tab)) {
+  if (!recorded) {
     fallbackAccessTime.set(tab, now);
+    return now;
   }
-  return fallbackAccessTime.get(tab);
+  return recorded;
 }
 
-function describeTab(tab, now) {
-  let url = "";
-  try {
-    url = tab.linkedBrowser?.currentURI?.spec || "";
-    if (!url || url === "about:blank") {
-      const state = JSON.parse(SessionStore.getTabState(tab));
-      url = tabUrl(tab, state);
+function isAutoArchivableTabState(tab, skipAudible = true) {
+  if (!canManualArchive(tab)) {
+    return false;
+  }
+  if (
+    tab.selected ||
+    tab === gBrowser.selectedTab ||
+    tab.pinned ||
+    tab.hasAttribute("zen-essential") ||
+    tab.group?.isZenFolder ||
+    tab.closest?.("zen-folder") ||
+    tab.hasAttribute("zen-live-folder-item-id") ||
+    tab.undiscardable ||
+    tab.linkedBrowser?.zenModeActive
+  ) {
+    return false;
+  }
+  if (
+    skipAudible &&
+    (tab.soundPlaying ||
+      tab.hasAttribute("soundplaying") ||
+      tab.pictureinpicture ||
+      tab.hasAttribute("pictureinpicture"))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function describeTab(tab, now, { thresholdMs = 0, skipAudible = true } = {}) {
+  const isConnected = !!tab?.isConnected && tab.ownerDocument === document;
+  const closing = !!tab?.closing;
+  const hasBrowser = !!tab?.linkedBrowser;
+  const selected = !!tab?.selected || tab === gBrowser.selectedTab;
+  const pinned = !!tab?.pinned;
+  const isEssential = !!tab?.hasAttribute("zen-essential");
+  const inFolder = !!(tab?.group?.isZenFolder || tab?.closest?.("zen-folder"));
+  const isEmptyTab = !!tab?.hasAttribute("zen-empty-tab");
+  const isGlance = !!(tab?.hasAttribute("zen-glance-tab") || tab?.hasAttribute("glance-id"));
+  const isLiveFolderItem = !!tab?.hasAttribute("zen-live-folder-item-id");
+  const undiscardable = !!tab?.undiscardable;
+  const zenModeActive = !!tab?.linkedBrowser?.zenModeActive;
+  const soundPlaying = !!(tab?.soundPlaying || tab?.hasAttribute("soundplaying"));
+  const pictureInPicture = !!(tab?.pictureinpicture || tab?.hasAttribute("pictureinpicture"));
+  const lastAccessed = getEffectiveLastAccessed(tab, now);
+  const splitGroupId = getSplitGroupId(tab);
+
+  const cheaplyExcluded =
+    isPrivate ||
+    !isConnected ||
+    closing ||
+    !hasBrowser ||
+    selected ||
+    pinned ||
+    isEssential ||
+    inFolder ||
+    isEmptyTab ||
+    isGlance ||
+    isLiveFolderItem ||
+    undiscardable ||
+    zenModeActive ||
+    (skipAudible && (soundPlaying || pictureInPicture)) ||
+    (thresholdMs > 0 && now - lastAccessed < thresholdMs);
+
+  let url = tab.linkedBrowser?.currentURI?.spec || "";
+  // Avoid expensive SessionStore JSON serialization/parsing on tabs already excluded by cheap checks.
+  if (!cheaplyExcluded && (!url || url === "about:blank")) {
+    try {
+      const lazyUrl = SessionStore.getLazyTabValue?.(tab, "url");
+      if (lazyUrl && lazyUrl !== "about:blank") {
+        url = lazyUrl;
+      } else {
+        const state = JSON.parse(SessionStore.getTabState(tab));
+        url = tabUrl(tab, state);
+      }
+    } catch {
+      url = tab.linkedBrowser?.currentURI?.spec || "";
     }
-  } catch {
-    url = tab.linkedBrowser?.currentURI?.spec || "";
   }
 
   return {
     tab,
     isPrivate,
-    isConnected: !!tab?.isConnected && tab.ownerDocument === document,
-    closing: !!tab?.closing,
-    hasBrowser: !!tab?.linkedBrowser,
-    selected: !!tab?.selected || tab === gBrowser.selectedTab,
-    pinned: !!tab?.pinned,
-    isEssential: !!tab?.hasAttribute("zen-essential"),
-    inFolder: !!(tab?.group?.isZenFolder || tab?.closest?.("zen-folder")),
-    isEmptyTab: !!tab?.hasAttribute("zen-empty-tab"),
-    isGlance: !!(tab?.hasAttribute("zen-glance-tab") || tab?.hasAttribute("glance-id")),
-    isLiveFolderItem: !!tab?.hasAttribute("zen-live-folder-item-id"),
-    undiscardable: !!tab?.undiscardable,
-    zenModeActive: !!tab?.linkedBrowser?.zenModeActive,
-    soundPlaying: !!(tab?.soundPlaying || tab?.hasAttribute("soundplaying")),
-    pictureInPicture: !!(tab?.pictureinpicture || tab?.hasAttribute("pictureinpicture")),
+    isConnected,
+    closing,
+    hasBrowser,
+    selected,
+    pinned,
+    isEssential,
+    inFolder,
+    isEmptyTab,
+    isGlance,
+    isLiveFolderItem,
+    undiscardable,
+    zenModeActive,
+    soundPlaying,
+    pictureInPicture,
     url,
-    lastAccessed: getEffectiveLastAccessed(tab, now),
-    splitGroupId: getSplitGroupId(tab),
+    lastAccessed,
+    splitGroupId,
   };
 }
 
@@ -419,8 +501,9 @@ function entryFromTab(tab, { reason = "manual", now = Date.now() } = {}) {
 
 // --- Archiving & Restoring ---------------------------------------------------
 
-async function archiveTabs(tabs, { reason = "manual", showToast = true } = {}) {
-  tabs = [...new Set(tabs)].filter(tab => canManualArchive(tab) && !archivingTabs.has(tab));
+async function archiveTabs(tabs, { reason = "manual", showToast = true, skipAudible = true } = {}) {
+  const check = reason === "auto" ? tab => isAutoArchivableTabState(tab, skipAudible) : canManualArchive;
+  tabs = [...new Set(tabs)].filter(tab => check(tab) && !archivingTabs.has(tab));
   if (!tabs.length) {
     return [];
   }
@@ -428,7 +511,7 @@ async function archiveTabs(tabs, { reason = "manual", showToast = true } = {}) {
     archivingTabs.add(tab);
   }
   try {
-    return await archiveReservedTabs(tabs, { reason, showToast });
+    return await archiveReservedTabs(tabs, { reason, showToast, skipAudible });
   } finally {
     for (const tab of tabs) {
       archivingTabs.delete(tab);
@@ -436,7 +519,25 @@ async function archiveTabs(tabs, { reason = "manual", showToast = true } = {}) {
   }
 }
 
-async function archiveReservedTabs(tabs, { reason, showToast }) {
+function filterValidAutoSplitGroups(tabs, skipAudible) {
+  const disqualifiedGroups = new Set();
+  const kept = [];
+  for (const tab of tabs) {
+    const groupId = getSplitGroupId(tab);
+    if (!isAutoArchivableTabState(tab, skipAudible)) {
+      if (groupId) {
+        disqualifiedGroups.add(groupId);
+      }
+      continue;
+    }
+    kept.push({ tab, groupId });
+  }
+  return kept
+    .filter(({ groupId }) => !groupId || !disqualifiedGroups.has(groupId))
+    .map(({ tab }) => tab);
+}
+
+async function archiveReservedTabs(tabs, { reason, showToast, skipAudible }) {
   const closing = tabs.filter(tab => !tab.hasAttribute("zen-essential"));
   // On manual archive, respect unsaved-form prompts just like closing a tab.
   if (reason === "manual" && closing.length && (await gBrowser.runBeforeUnloadForTabs(closing))) {
@@ -453,7 +554,10 @@ async function archiveReservedTabs(tabs, { reason, showToast }) {
         tabs.filter(canManualArchive).map(tab => flusher.flush(tab.linkedBrowser).catch(() => {}))
       );
     }
-    tabs = tabs.filter(canManualArchive);
+    tabs =
+      reason === "auto"
+        ? filterValidAutoSplitGroups(tabs, skipAudible)
+        : tabs.filter(canManualArchive);
     if (!tabs.length) {
       return [];
     }
@@ -481,7 +585,33 @@ async function archiveReservedTabs(tabs, { reason, showToast }) {
     return [];
   }
 
-  const toClose = tabs.filter((tab, index) => !entries[index].copy && canManualArchive(tab));
+  // Re-verify after async disk write so an auto-archive sweep never closes a tab
+  // (or half a split group) the user just focused, pinned, or started playing audio in.
+  const allowedAutoTabs =
+    reason === "auto" ? new Set(filterValidAutoSplitGroups(tabs, skipAudible)) : null;
+  const canCloseNow =
+    reason === "auto" ? tab => allowedAutoTabs.has(tab) : canManualArchive;
+  const finalTabs = [];
+  const finalEntries = [];
+  const abortedIds = [];
+  for (let i = 0; i < tabs.length; i++) {
+    const tab = tabs[i];
+    const entry = entries[i];
+    if (entry.copy || canCloseNow(tab)) {
+      finalTabs.push(tab);
+      finalEntries.push(entry);
+    } else {
+      abortedIds.push(entry.id);
+    }
+  }
+  if (abortedIds.length) {
+    await TabArchive.remove(abortedIds).catch(console.error);
+  }
+  if (!finalEntries.length) {
+    return [];
+  }
+
+  const toClose = finalTabs.filter((tab, index) => !finalEntries[index].copy && canCloseNow(tab));
   if (toClose.length) {
     gBrowser.removeTabs(toClose, {
       animate: reason === "manual",
@@ -492,14 +622,16 @@ async function archiveReservedTabs(tabs, { reason, showToast }) {
   }
 
   if (showToast) {
-    const copies = entries.filter(entry => entry.copy).map(entry => entry.id);
-    const closed = entries.filter(entry => !entry.copy).map(entry => entry.id);
+    const selectedIndex = finalTabs.indexOf(selected);
+    const selectedId = selectedIndex >= 0 ? finalEntries[selectedIndex]?.id : null;
+    const copies = finalEntries.filter(entry => entry.copy).map(entry => entry.id);
+    const closed = finalEntries.filter(entry => !entry.copy).map(entry => entry.id);
     const select = toClose.includes(selected);
     const toastId =
       reason === "auto" ? "zen-tab-archive-toast-auto-archived" : "zen-tab-archive-toast-archived";
 
     toast(toastId, {
-      l10nArgs: { tabCount: entries.length },
+      l10nArgs: { tabCount: finalEntries.length },
       timeout: 5000,
       button: {
         id: `zen-tab-archive-toast-undo-${reason}`,
@@ -512,6 +644,7 @@ async function archiveReservedTabs(tabs, { reason, showToast }) {
             await TabArchive.restore(closed, {
               window,
               select,
+              selectedId,
               removeEntry: true,
             });
           }
@@ -520,12 +653,14 @@ async function archiveReservedTabs(tabs, { reason, showToast }) {
     });
   }
 
-  return entries;
+  return finalEntries;
 }
 
 async function scanAndArchive({ thresholdMs, skipAudible, showToast }) {
   const now = Date.now();
-  const descriptors = allWindowTabs().map(tab => describeTab(tab, now));
+  const descriptors = allWindowTabs().map(tab =>
+    describeTab(tab, now, { thresholdMs, skipAudible })
+  );
   const candidates = selectAutoArchiveCandidates(descriptors, {
     now,
     thresholdMs,
@@ -536,7 +671,7 @@ async function scanAndArchive({ thresholdMs, skipAudible, showToast }) {
   }
   return archiveTabs(
     candidates.map(desc => desc.tab),
-    { reason: "auto", showToast }
+    { reason: "auto", showToast, skipAudible }
   );
 }
 
@@ -600,11 +735,15 @@ function restoreOneEntry(entry, index, { targetWorkspaceId = null } = {}) {
   }
 
   try {
+    const now = Date.now();
+    // Reset lastAccessed so a background-restored or undone tab isn't immediately re-archived.
+    state.lastAccessed = now;
     if (workspaceId && workspaces?.moveTabToWorkspace) {
       workspaces.moveTabToWorkspace(tab, workspaceId);
     }
     SessionStore.setTabState(tab, state);
-    fallbackAccessTime.set(tab, Date.now());
+    tab.updateLastAccessed?.();
+    fallbackAccessTime.set(tab, now);
   } catch (e) {
     gBrowser.removeTab(tab, {
       animate: false,
@@ -629,26 +768,42 @@ async function selectTab(tab) {
   window.focus();
 }
 
-async function restoreEntries(entries, { targetWorkspaceId = null, select = true, keepLibraryOpen = false } = {}) {
+async function restoreEntries(
+  entries,
+  { targetWorkspaceId = null, select = true, selectedId = null, keepLibraryOpen = false } = {}
+) {
+  const library = document.querySelector("zen-library");
   const restored = [];
-  for (const [index, entry] of entries.entries()) {
-    try {
-      restored.push(restoreOneEntry(entry, index, { targetWorkspaceId }));
-    } catch (e) {
-      console.error("Zen Tab Archive: failed to restore entry", entry.url, e);
+  const openAll = () => {
+    for (const [index, entry] of entries.entries()) {
+      try {
+        restored.push({ entry, tab: restoreOneEntry(entry, index, { targetWorkspaceId }) });
+      } catch (e) {
+        console.error("Zen Tab Archive: failed to restore entry", entry.url, e);
+      }
     }
+  };
+
+  // ZenLibrary closes on TabOpen unless tabs are opened inside keepOpenWhile().
+  if (keepLibraryOpen && library?.keepOpenWhile) {
+    library.keepOpenWhile(openAll);
+  } else {
+    openAll();
   }
+
   if (!restored.length) {
     throw new Error("Could not restore any archived tabs");
   }
   if (select && !keepLibraryOpen) {
-    const library = document.querySelector("zen-library");
-    if (library?.isOpen) {
-      library.close?.();
+    const Library = customElements.get("zen-library");
+    if (Library?.isLibraryOpen) {
+      Library.close?.();
     }
-    await selectTab(restored[0]);
+    const target =
+      (selectedId && restored.find(item => item.entry.id === selectedId)?.tab) || restored[0].tab;
+    await selectTab(target);
   }
-  return restored;
+  return restored.map(item => item.entry);
 }
 
 function archiveSelectedTabs() {
@@ -657,9 +812,10 @@ function archiveSelectedTabs() {
 }
 
 function showArchivedTabs() {
+  const Library = customElements.get("zen-library");
   const library = document.querySelector("zen-library");
-  if (library?.zenLibrarySections?.[SECTION_ID]) {
-    library.toggle?.(SECTION_ID);
+  if (Library?.toggle && Library.isAvailable !== false && library?.zenLibrarySections?.[SECTION_ID]) {
+    Library.toggle(SECTION_ID);
     return;
   }
   const menu = document.getElementById("zen-tab-archive-history-menu");
@@ -747,7 +903,10 @@ function setupMenubar() {
         image: safeIconUrl(entry.icon, entry.url),
       });
       item.addEventListener("command", () =>
-        TabArchive.restore([entry.id], { window, select: true })
+        TabArchive.restore([entry.id], { window, select: true }).catch(e => {
+          console.error("Zen Tab Archive: restore failed", e);
+          toast("zen-tab-archive-toast-restore-failed", { timeout: 4000 });
+        })
       );
       popup.append(item);
     }
@@ -837,7 +996,7 @@ async function setupLibrarySection() {
         {
           l10nId: "zen-tab-archive-library-sweep-now",
           command: async () => {
-            const count = await TabArchive.runAutoArchiveSweep();
+            const count = await TabArchive.runAutoArchiveSweep({ force: true });
             if (!count) {
               toast("zen-tab-archive-toast-none-inactive", { timeout: 3000 });
             }
@@ -886,8 +1045,11 @@ async function setupLibrarySection() {
       super.disconnectedCallback();
       Services.obs.removeObserver(this.#observer, TabArchive.changedTopic);
       clearInterval(this.#ticker);
+      this.#menu?.hidePopup?.();
       this.#menu?.remove();
       this.#menu = null;
+      this.#menuEntry = null;
+      this.#menuRow = null;
     }
 
     #startTicker() {
@@ -1300,6 +1462,7 @@ async function setupLibrarySection() {
     }
   });
   observer.observe(document.documentElement, { childList: true, subtree: true });
+  window.addEventListener("unload", () => observer.disconnect(), { once: true });
 }
 
 // --- Bootstrapping -----------------------------------------------------------
@@ -1370,7 +1533,7 @@ if (!isPrivate) {
     archiveTabs,
     archiveSelectedTabs,
     showArchivedTabs,
-    sweepNow: () => TabArchive.runAutoArchiveSweep(),
+    sweepNow: (opts = { force: true }) => TabArchive.runAutoArchiveSweep(opts),
     store: TabArchive,
   };
 

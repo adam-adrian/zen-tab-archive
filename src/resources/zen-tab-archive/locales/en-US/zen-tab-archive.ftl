@@ -1,7 +1,8 @@
 # Zen Tab Archive (en-US)
 
 zen-tab-archive-library-title = Archived
-zen-tab-archive-library-search = Search archived tabs
+zen-tab-archive-library-search =
+    .placeholder = Search archived tabs
 zen-tab-archive-library-filter-title = Filter
 zen-tab-archive-library-filter-space = Space
 zen-tab-archive-library-filter-reason = Source
@@ -9,8 +10,10 @@ zen-tab-archive-library-filter-auto = Auto-archived
 zen-tab-archive-library-filter-manual = Archived manually
 zen-tab-archive-library-empty = No archived tabs yet
 zen-tab-archive-library-no-results = No matching archived tabs
-zen-tab-archive-library-sweep-now = Archive inactive tabs now
-zen-tab-archive-library-clear-all = Clear all archived tabs
+zen-tab-archive-library-sweep-now =
+    .label = Archive inactive tabs now
+zen-tab-archive-library-clear-all =
+    .label = Clear all archived tabs
 
 zen-tab-archive-context-menu =
     .label = { $tabCount ->
@@ -47,7 +50,8 @@ zen-tab-archive-row-menu-copy =
 zen-tab-archive-row-menu-remove =
     .label = Delete
 
-zen-tab-archive-toast-undo = Undo
+zen-tab-archive-toast-undo =
+    .label = Undo
 zen-tab-archive-toast-archived = { $tabCount ->
     [one] Tab archived
    *[other] { $tabCount } tabs archived

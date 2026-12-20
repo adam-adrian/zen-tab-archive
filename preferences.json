@@ -88,7 +88,7 @@
   },
   {
     "type": "separator",
-    "label": "Restore & Retention"
+    "label": "Restore and Retention"
   },
   {
     "property": "zen.tab-archive.remove-on-restore",

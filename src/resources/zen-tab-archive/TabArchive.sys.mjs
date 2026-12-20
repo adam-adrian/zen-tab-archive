@@ -18,6 +18,7 @@ import {
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
+  AsyncShutdown: "resource://gre/modules/AsyncShutdown.sys.mjs",
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
 });
@@ -51,10 +52,27 @@ class TabArchiveStore {
 
   constructor() {
     this.#registerL10n();
+    this.#registerShutdownBlocker();
     Services.obs.addObserver(this, "wake_notification");
     Services.obs.addObserver(this, "quit-application-granted");
     Services.prefs.addObserver(PREF_BRANCH, this);
     this.#rescheduleTimer();
+  }
+
+  #registerShutdownBlocker() {
+    try {
+      lazy.AsyncShutdown?.profileBeforeChange?.addBlocker(
+        "ZenTabArchive: flush pending archive writes",
+        async () => {
+          await this.#queue;
+          if (this.#dirty) {
+            await this.#save(this.entries).catch(console.error);
+          }
+        }
+      );
+    } catch (e) {
+      console.error("Zen Tab Archive: could not register shutdown blocker", e);
+    }
   }
 
   get resourceURL() {
@@ -279,12 +297,14 @@ class TabArchiveStore {
   /**
    * Restores one or more archived entries into a browser window.
    * Respects `zen.tab-archive.remove-on-restore` unless overridden.
+   * Only entries that actually succeeded in restoring are removed.
    *
    * @param {string[]} ids
    * @param {{
    *   window?: Window,
    *   targetWorkspaceId?: string|null,
    *   select?: boolean,
+   *   selectedId?: string|null,
    *   keepLibraryOpen?: boolean,
    *   removeEntry?: boolean,
    * }} [options]
@@ -304,24 +324,38 @@ class TabArchiveStore {
         throw new Error("No available browser window to restore tabs");
       }
       const select = options.select ?? this.shouldSelectOnRestore();
-      await hooks.restoreEntries(targets, {
+      const restored = await hooks.restoreEntries(targets, {
         targetWorkspaceId: options.targetWorkspaceId ?? null,
         select,
+        selectedId: options.selectedId ?? null,
         keepLibraryOpen: !!options.keepLibraryOpen,
       });
 
+      const restoredEntries = Array.isArray(restored) ? restored : targets;
+      const restoredIds = new Set(restoredEntries.map(entry => entry.id));
       const shouldRemove = options.removeEntry ?? this.shouldRemoveOnRestore();
-      if (shouldRemove) {
+      if (shouldRemove && restoredIds.size) {
         await this.#commit(
-          this.entries.filter(entry => !set.has(entry.id)),
+          this.entries.filter(entry => !restoredIds.has(entry.id)),
           { ignoreWriteFailure: true }
         );
       }
-      return targets;
+      return restoredEntries;
     });
   }
 
   // --- Auto-archive scheduler ------------------------------------------------
+
+  #flushDirty() {
+    if (!this.#dirty) {
+      return Promise.resolve();
+    }
+    return this.#enqueue(async () => {
+      if (this.#dirty) {
+        await this.#save(this.entries).catch(console.error);
+      }
+    });
+  }
 
   #computeSweepIntervalMs() {
     const threshold = this.getThresholdMs();
@@ -336,6 +370,7 @@ class TabArchiveStore {
     const interval = this.#computeSweepIntervalMs();
     this.#sweepTimer.initWithCallback(
       () => {
+        this.#flushDirty().catch(console.error);
         this.prune().catch(console.error);
         this.runAutoArchiveSweep().catch(console.error);
       },
@@ -347,9 +382,15 @@ class TabArchiveStore {
   /**
    * Runs one auto-archive pass across all registered normal windows.
    * Returns the total number of tabs archived.
+   *
+   * @param {{ force?: boolean }} [options] - When force=true, runs even if auto-archive is disabled.
    */
-  async runAutoArchiveSweep() {
-    if (this.#shuttingDown || !this.#startupDone || !this.isAutoArchiveEnabled() || this.#sweeping) {
+  async runAutoArchiveSweep({ force = false } = {}) {
+    if (
+      this.#shuttingDown ||
+      (!force && (!this.#startupDone || !this.isAutoArchiveEnabled())) ||
+      this.#sweeping
+    ) {
       return 0;
     }
     this.#sweeping = true;
@@ -357,7 +398,7 @@ class TabArchiveStore {
       await this.load();
       const thresholdMs = this.getThresholdMs();
       const skipAudible = this.shouldSkipAudible();
-      const showToast = this.shouldShowAutoToast();
+      const showToast = force ? true : this.shouldShowAutoToast();
       let archivedCount = 0;
 
       for (const [win, hooks] of [...this.#windows]) {
@@ -387,18 +428,32 @@ class TabArchiveStore {
 
   observe(_subject, topic, data) {
     if (topic === "nsPref:changed") {
-      if (data === PREF_BRANCH + "archive-after" || data === PREF_BRANCH + "custom-archive-after" || data === PREF_BRANCH + "enabled") {
+      if (data === PREF_BRANCH + "archive-after") {
+        this.#rescheduleTimer();
+        // Don't immediately sweep with a stale default when switching to "custom".
+        const val = Services.prefs.getStringPref(data, "").trim().toLowerCase();
+        if (val !== "custom" && this.#startupDone && this.isAutoArchiveEnabled()) {
+          this.runAutoArchiveSweep().catch(console.error);
+        }
+      } else if (data === PREF_BRANCH + "custom-archive-after" || data === PREF_BRANCH + "enabled") {
         this.#rescheduleTimer();
         if (this.#startupDone && this.isAutoArchiveEnabled()) {
           this.runAutoArchiveSweep().catch(console.error);
         }
-      } else if (data === PREF_BRANCH + "retention" || data === PREF_BRANCH + "custom-retention") {
+      } else if (data === PREF_BRANCH + "retention") {
+        // Don't immediately prune with a stale default when switching to "custom".
+        const val = Services.prefs.getStringPref(data, "").trim().toLowerCase();
+        if (val !== "custom") {
+          this.prune().catch(console.error);
+        }
+      } else if (data === PREF_BRANCH + "custom-retention") {
         this.prune().catch(console.error);
       }
       return;
     }
     if (topic === "wake_notification") {
       if (this.#startupDone) {
+        this.#flushDirty().catch(console.error);
         this.prune().catch(console.error);
         this.runAutoArchiveSweep().catch(console.error);
       }
@@ -411,7 +466,7 @@ class TabArchiveStore {
       Services.obs.removeObserver(this, "wake_notification");
       Services.obs.removeObserver(this, "quit-application-granted");
       Services.prefs.removeObserver(PREF_BRANCH, this);
-      if (this.#dirty) {
+      if (this.#dirty && !lazy.AsyncShutdown?.profileBeforeChange) {
         this.#save(this.entries).catch(console.error);
       }
     }
