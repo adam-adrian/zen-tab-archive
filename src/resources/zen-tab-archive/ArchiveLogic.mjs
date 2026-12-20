@@ -446,3 +446,141 @@ export function computeAutoArchiveRemainingMs(targetDesc, allDescriptors, option
   }
   return Math.max(0, latestArchiveAt - options.now);
 }
+
+// --- URL Bar Matching --------------------------------------------------------
+
+const URLBAR_PREFIX_RE = /^(?:@archived?(?:\s+|$)|arc\s+)/i;
+const URLBAR_PROTOCOL_RE = /^[a-z][a-z0-9+.-]*:/i;
+
+export const URLBAR_MIN_QUERY_LENGTH = 2;
+export const URLBAR_MAX_RESULTS = 3;
+export const URLBAR_MAX_PREFIXED_RESULTS = 8;
+
+/**
+ * Parses a URL bar search string for archived tab suggestions.
+ * Supports explicit prefixes (`@archive`, `@archived`, `arc `) as well as
+ * normal queries (at least 2 characters, excluding explicit URL protocols).
+ * Returns null if the query should not trigger archived suggestions.
+ *
+ * @param {unknown} rawSearchString
+ * @returns {{ isPrefixed: boolean, query: string, tokens: string[] }|null}
+ */
+export function parseUrlbarArchiveQuery(rawSearchString) {
+  if (typeof rawSearchString !== "string") {
+    return null;
+  }
+  const trimmedStart = rawSearchString.trimStart();
+  if (!trimmedStart) {
+    return null;
+  }
+  const prefixMatch = trimmedStart.match(URLBAR_PREFIX_RE);
+  if (prefixMatch) {
+    const query = trimmedStart.slice(prefixMatch[0].length).trim().toLowerCase();
+    const tokens = query ? query.split(/\s+/).filter(Boolean) : [];
+    return { isPrefixed: true, query, tokens };
+  }
+  const query = trimmedStart.trim().toLowerCase();
+  if (query.length < URLBAR_MIN_QUERY_LENGTH || URLBAR_PROTOCOL_RE.test(query)) {
+    return null;
+  }
+  const tokens = query.split(/\s+/).filter(Boolean);
+  if (!tokens.length) {
+    return null;
+  }
+  return { isPrefixed: false, query, tokens };
+}
+
+/**
+ * Matches and ranks archived entries for the URL bar, strictly scoped to
+ * `activeWorkspaceId`.
+ *
+ * @param {object[]} entries Sorted newest-first archived entries
+ * @param {{
+ *   activeWorkspaceId: string|null|undefined,
+ *   searchString: string,
+ *   maxResults?: number,
+ *   maxPrefixedResults?: number,
+ * }} options
+ * @returns {{ isPrefixed: boolean, tokens: string[], entries: object[] }}
+ */
+export function matchArchivedEntriesForUrlbar(
+  entries,
+  {
+    activeWorkspaceId,
+    searchString,
+    maxResults = URLBAR_MAX_RESULTS,
+    maxPrefixedResults = URLBAR_MAX_PREFIXED_RESULTS,
+  }
+) {
+  const parsed = parseUrlbarArchiveQuery(searchString);
+  if (!parsed || !activeWorkspaceId || !Array.isArray(entries) || !entries.length) {
+    return { isPrefixed: Boolean(parsed?.isPrefixed), tokens: parsed?.tokens ?? [], entries: [] };
+  }
+
+  const limit = parsed.isPrefixed ? maxPrefixedResults : maxResults;
+  const scoped = entries.filter(entry => entry?.workspaceId === activeWorkspaceId);
+  if (!scoped.length || limit <= 0) {
+    return { isPrefixed: parsed.isPrefixed, tokens: parsed.tokens, entries: [] };
+  }
+
+  if (!parsed.tokens.length) {
+    return {
+      isPrefixed: true,
+      tokens: [],
+      entries: [...scoped].sort(byArchivedAtDesc).slice(0, limit),
+    };
+  }
+
+  const scored = [];
+  for (const entry of scoped) {
+    const title = (entry.title || "").toLowerCase();
+    const url = (entry.url || "").toLowerCase();
+    let host = "";
+    try {
+      host = new URL(entry.url).hostname.replace(/^www\./, "").toLowerCase();
+    } catch {}
+
+    let score = 0;
+    let matchedAll = true;
+    let matchedChars = 0;
+
+    for (const token of parsed.tokens) {
+      const inTitle = title.includes(token);
+      const inHost = host.includes(token);
+      const inUrl = url.includes(token);
+      if (!inTitle && !inUrl) {
+        matchedAll = false;
+        break;
+      }
+      matchedChars += token.length;
+      if (title.startsWith(token) || host.startsWith(token)) {
+        score += 50;
+      } else if (inTitle) {
+        score += 25;
+      } else if (inHost) {
+        score += 20;
+      } else {
+        score += 10;
+      }
+    }
+    if (!matchedAll) {
+      continue;
+    }
+
+    if (title === parsed.query || host === parsed.query) {
+      score += 100;
+    } else if (title.startsWith(parsed.query) || host.startsWith(parsed.query)) {
+      score += 40;
+    }
+    const denom = Math.max(1, title.length || url.length);
+    score += Math.min(1, matchedChars / denom) * 15;
+    scored.push({ entry, score });
+  }
+
+  scored.sort((a, b) => b.score - a.score || byArchivedAtDesc(a.entry, b.entry));
+  return {
+    isPrefixed: parsed.isPrefixed,
+    tokens: parsed.tokens,
+    entries: scored.slice(0, limit).map(item => item.entry),
+  };
+}

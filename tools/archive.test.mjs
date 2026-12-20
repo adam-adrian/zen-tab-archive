@@ -14,7 +14,9 @@ import {
   formatDurationShort,
   isBlankOrInternalUrl,
   isTabEligibleForAutoArchive,
+  matchArchivedEntriesForUrlbar,
   parseDuration,
+  parseUrlbarArchiveQuery,
   pruneEntries,
   resolveDurationMs,
   resolveSpaceThresholdMs,
@@ -927,6 +929,270 @@ test("TabArchive enforces global master switch timer, forced sweep queueing, wor
     assert.deepEqual(l10nSource.index, [
       `${l10nSource.prePath.replace("{locale}", "en-US")}zen-tab-archive.ftl`,
     ]);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("parseUrlbarArchiveQuery and matchArchivedEntriesForUrlbar enforce prefixes, ranking, and Space scoping", () => {
+  // Invalid / ignored inputs
+  assert.equal(parseUrlbarArchiveQuery(""), null);
+  assert.equal(parseUrlbarArchiveQuery("   "), null);
+  assert.equal(parseUrlbarArchiveQuery("a"), null);
+  assert.equal(parseUrlbarArchiveQuery("https://example.com"), null);
+  assert.equal(parseUrlbarArchiveQuery("about:config"), null);
+
+  // Normal 2+ char queries
+  assert.deepEqual(parseUrlbarArchiveQuery("gh"), {
+    isPrefixed: false,
+    query: "gh",
+    tokens: ["gh"],
+  });
+  assert.deepEqual(parseUrlbarArchiveQuery("Zen Docs"), {
+    isPrefixed: false,
+    query: "zen docs",
+    tokens: ["zen", "docs"],
+  });
+  // "arcade" must NOT be mistaken for the "arc " prefix
+  assert.deepEqual(parseUrlbarArchiveQuery("arcade"), {
+    isPrefixed: false,
+    query: "arcade",
+    tokens: ["arcade"],
+  });
+
+  // Explicit prefixes (@archive, @archived, "arc ")
+  assert.deepEqual(parseUrlbarArchiveQuery("@archive"), {
+    isPrefixed: true,
+    query: "",
+    tokens: [],
+  });
+  assert.deepEqual(parseUrlbarArchiveQuery("@archived git"), {
+    isPrefixed: true,
+    query: "git",
+    tokens: ["git"],
+  });
+  assert.deepEqual(parseUrlbarArchiveQuery("arc "), {
+    isPrefixed: true,
+    query: "",
+    tokens: [],
+  });
+  assert.deepEqual(parseUrlbarArchiveQuery("ARC react hooks"), {
+    isPrefixed: true,
+    query: "react hooks",
+    tokens: ["react", "hooks"],
+  });
+
+  const now = 1_700_000_000_000;
+  const entries = [
+    makeEntry("other-space", {
+      workspaceId: "ws-other",
+      title: "GitHub Dashboard",
+      url: "https://github.com/dashboard",
+      archivedAt: now - 1000,
+    }),
+    makeEntry("url-only", {
+      workspaceId: "ws-active",
+      title: "Pull Requests",
+      url: "https://github.com/org/repo/pulls",
+      archivedAt: now - 2000,
+    }),
+    makeEntry("exact-title", {
+      workspaceId: "ws-active",
+      title: "GitHub",
+      url: "https://github.com/",
+      archivedAt: now - 5000,
+    }),
+    makeEntry("prefix-title", {
+      workspaceId: "ws-active",
+      title: "GitHub Docs",
+      url: "https://docs.github.com/",
+      archivedAt: now - 3000,
+    }),
+    makeEntry("extra-1", {
+      workspaceId: "ws-active",
+      title: "GitHub Issues",
+      url: "https://github.com/issues",
+      archivedAt: now - 4000,
+    }),
+  ];
+
+  // Strictly scoped to activeWorkspaceId; exact/prefix rank above URL-only; capped at 3 normally
+  const normal = matchArchivedEntriesForUrlbar(entries, {
+    activeWorkspaceId: "ws-active",
+    searchString: "github",
+  });
+  assert.equal(normal.isPrefixed, false);
+  assert.equal(normal.entries.length, 3);
+  assert.ok(normal.entries.every(e => e.workspaceId === "ws-active"));
+  assert.equal(normal.entries[0].id, "exact-title");
+  assert.equal(normal.entries[1].id, "prefix-title");
+
+  // Prefixed "@archive" with empty query returns all matching entries in active Space (up to 8) newest-first
+  const prefixedAll = matchArchivedEntriesForUrlbar(entries, {
+    activeWorkspaceId: "ws-active",
+    searchString: "@archive",
+  });
+  assert.equal(prefixedAll.isPrefixed, true);
+  assert.deepEqual(
+    prefixedAll.entries.map(e => e.id),
+    ["url-only", "prefix-title", "extra-1", "exact-title"]
+  );
+
+  // Prefixed "@archive github" returns up to 8 (all 4 matching in ws-active, excluding ws-other)
+  const prefixedQuery = matchArchivedEntriesForUrlbar(entries, {
+    activeWorkspaceId: "ws-active",
+    searchString: "@archive github",
+  });
+  assert.equal(prefixedQuery.entries.length, 4);
+  assert.ok(!prefixedQuery.entries.some(e => e.id === "other-space"));
+
+  // Missing activeWorkspaceId returns nothing
+  assert.deepEqual(
+    matchArchivedEntriesForUrlbar(entries, { activeWorkspaceId: "", searchString: "@archive" })
+      .entries,
+    []
+  );
+});
+
+test("TabArchive registers UrlbarProvider, serves strictly active-Space results, restores on engagement, and unregisters on quit", async () => {
+  const registered = new Map();
+  let unregistered = 0;
+
+  class MockUrlbarProvider {}
+  class MockUrlbarResult {
+    constructor(opts) {
+      Object.assign(this, opts);
+    }
+  }
+  const MockUrlbarShared = {
+    PROVIDER_TYPE: { PROFILE: 2 },
+    RESULT_TYPE: { DYNAMIC: 8 },
+    RESULT_SOURCE: { TABS: 4 },
+    HIGHLIGHT: { TYPED: 1 },
+    MAX_TEXT_LENGTH: 255,
+    prepareUrlForDisplay: url => url.replace(/^https?:\/\//, ""),
+    getIconForUrl: url => `page-icon:${url}`,
+    getTokenMatches: (tokens, str) => {
+      const idx = str.toLowerCase().indexOf(tokens[0]?.lowerCaseValue || "");
+      return idx >= 0 ? [[idx, tokens[0].lowerCaseValue.length]] : [];
+    },
+  };
+  const mockManager = {
+    getProvider: name => registered.get(name),
+    registerProvider(p) {
+      registered.set(p.name, p);
+    },
+    unregisterProvider(p) {
+      if (registered.delete(p.name)) {
+        unregistered++;
+      }
+    },
+  };
+
+  const h = await createStoreHarness({});
+  try {
+    // Re-import with ChromeUtils.importESModule providing mock Urlbar modules
+    const prevImport = globalThis.ChromeUtils.importESModule;
+    globalThis.ChromeUtils.importESModule = uri => {
+      if (uri.includes("UrlbarProvidersManager")) {
+        return { ProvidersManager: { getInstanceForSap: () => mockManager } };
+      }
+      if (uri.includes("UrlbarUtils")) {
+        return { UrlbarProvider: MockUrlbarProvider };
+      }
+      if (uri.includes("UrlbarShared")) {
+        return { UrlbarShared: MockUrlbarShared };
+      }
+      if (uri.includes("UrlbarResult")) {
+        return { UrlbarResult: MockUrlbarResult };
+      }
+      throw new Error(`Unexpected module: ${uri}`);
+    };
+
+    try {
+      const mod = await import(
+        `../src/resources/zen-tab-archive/TabArchive.sys.mjs?urlbar=${Date.now()}-${Math.random()}`
+      );
+      const { TabArchive } = mod;
+      const provider = registered.get("ZenTabArchiveUrlbarProvider");
+      assert.ok(provider, "Urlbar provider should be registered");
+
+      // isActive checks
+      assert.equal(await provider.isActive({ isPrivate: false, searchString: "zen" }), true);
+      assert.equal(await provider.isActive({ isPrivate: false, searchString: "@archive" }), true);
+      assert.equal(await provider.isActive({ isPrivate: true, searchString: "@archive" }), false);
+      assert.equal(
+        await provider.isActive({ isPrivate: false, searchMode: { source: 1 }, searchString: "zen" }),
+        false
+      );
+      h.prefs.set("zen.tab-archive.urlbar-suggestions", false);
+      assert.equal(await provider.isActive({ isPrivate: false, searchString: "@archive" }), false);
+      h.prefs.set("zen.tab-archive.urlbar-suggestions", true);
+
+      // Populate entries across two Spaces
+      const restoredCalls = [];
+      const win = {
+        closed: false,
+        gZenWorkspaces: { activeWorkspace: "ws-1" },
+        gBrowser: { selectedBrowser: { focus() {} } },
+      };
+      TabArchive.registerWindow(win, {
+        async restoreEntries(entries, opts) {
+          restoredCalls.push({ ids: entries.map(e => e.id), opts });
+          return entries;
+        },
+      });
+      await TabArchive.add([
+        makeEntry("in-ws1", {
+          workspaceId: "ws-1",
+          title: "Zen Docs",
+          url: "https://docs.zen-browser.app/",
+          icon: "javascript:alert(1)",
+        }),
+        makeEntry("in-ws2", {
+          workspaceId: "ws-2",
+          title: "Zen Other Space",
+          url: "https://zen-browser.app/other",
+        }),
+      ]);
+
+      const emitted = [];
+      await provider.startQuery(
+        { isPrivate: false, isCancelled: false, searchString: "@archive zen" },
+        (_prov, result) => emitted.push(result),
+        { browserWindow: win }
+      );
+      assert.equal(emitted.length, 1);
+      assert.equal(emitted[0].payload.archiveId, "in-ws1");
+      assert.equal(emitted[0].suggestedIndex, 1);
+      // Unsafe javascript: icon falls back to page-icon:
+      assert.equal(emitted[0].payload.icon, "page-icon:https://docs.zen-browser.app/");
+      assert.deepEqual(emitted[0].payload.titleHighlights, [[0, 3]]);
+
+      const template = provider.getViewTemplate();
+      assert.equal(template.attributes.selectable, true);
+      const update = provider.getViewUpdate(emitted[0]);
+      assert.equal(update.title.textContent, "Zen Docs");
+      assert.equal(update.url.attributes.hidden, false);
+
+      // Engagement restores the archived entry in the window
+      provider.onEngagement({}, { browserWindow: win }, {
+        result: emitted[0],
+        element: { documentGlobal: win },
+      });
+      // Wait for queued restore promise
+      await new Promise(r => setTimeout(r, 20));
+      assert.equal(restoredCalls.length, 1);
+      assert.deepEqual(restoredCalls[0].ids, ["in-ws1"]);
+      assert.equal(restoredCalls[0].opts.select, true);
+      assert.equal(TabArchive.get("in-ws1"), null);
+
+      // quit-application-granted unregisters provider cleanly
+      TabArchive.observe(null, "quit-application-granted", "");
+      assert.equal(unregistered, 1);
+    } finally {
+      globalThis.ChromeUtils.importESModule = prevImport;
+    }
   } finally {
     await h.cleanup();
   }

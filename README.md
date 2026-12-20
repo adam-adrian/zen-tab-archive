@@ -12,7 +12,8 @@ Built for [Sine](https://github.com/CosmoCreeper/Sine) (and compatible with `fx-
 - **Full SessionStore state**: Saves full tab state (including back/forward history, container, and Space) in `<profile>/zen-tab-archive.json` so restored tabs come back intact across restarts.
 - **Per-workspace policies**: Right-click any Space → **Tab Archive** to use the global default, disable auto-archiving for that Space, pick a custom inactivity duration (presets or custom prompt), sweep inactive tabs, archive all unpinned tabs, or open Zen Library pre-filtered to that Space.
 - **Native Zen Library tab**: Adds an **Archived** section to Zen Library with search, Space & Source (auto/manual) filters, date grouping, middle-click/Ctrl-click background restore, rich row actions (including **Restore to Space**), and bulk **Restore / Clear** matching tabs.
-- **Manual archiving & countdown**: Right-click any tab (or multi-selection) and choose **Archive Tab** (showing remaining auto-archive time when eligible), or press `Alt+Shift+A` (customizable in `about:keyboard`). Both manual and auto-archiving offer an Undo toast.
+- **URL bar suggestions (Space-scoped)**: Archived tabs from the active Space appear automatically in the URL bar while typing (2+ characters, up to 3 results), or type `@archive`, `@archived`, or `arc ` to browse/filter up to 8 archived tabs in the current Space and restore them with full SessionStore state.
+- **Manual archiving & countdown**: Right-click any tab (or multi-selection) and choose **Archive Tab** (showing remaining auto-archive time in a right-aligned badge when eligible), or press `Alt+Shift+A` (customizable in `about:keyboard`). Both manual and auto-archiving offer an Undo toast.
 - **Configurable in Sine Settings**:
   - Enable/disable auto-archive
   - Inactivity threshold (`1h` to `30d`, or custom duration like `30m` / `2d`)
@@ -46,6 +47,7 @@ In Browser Console, `window.gZenTabArchive` exposes helpers including `gZenTabAr
 | `zen.tab-archive.custom-retention` | `30d` | Custom retention period when `retention` is `custom` |
 | `zen.tab-archive.skip-audible` | `true` | Skip tabs playing audio or Picture-in-Picture during auto-archive |
 | `zen.tab-archive.select-on-restore` | `true` | Switch focus to the tab when restored from Library |
+| `zen.tab-archive.urlbar-suggestions` | `true` | Suggest archived tabs from the current Space in the URL bar |
 | `zen.tab-archive.show-auto-toast` | `true` | Show a toast with Undo when tabs are auto-archived |
 
 ## Development

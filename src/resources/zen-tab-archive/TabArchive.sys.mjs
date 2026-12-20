@@ -11,7 +11,10 @@ import {
   MIN_ARCHIVE_AFTER_MS,
   MS,
   byArchivedAtDesc,
+  formatDurationShort,
+  matchArchivedEntriesForUrlbar,
   parseDuration,
+  parseUrlbarArchiveQuery,
   pruneEntries,
   resolveDurationMs,
   resolveSpaceThresholdMs,
@@ -33,6 +36,9 @@ const PREF_BRANCH = "zen.tab-archive.";
 const CHANGED_TOPIC = "zen-tab-archive-changed";
 const L10N_SOURCE = "zen-tab-archive";
 const L10N_LOCALES = ["en-US"];
+const URLBAR_PROVIDER_NAME = "ZenTabArchiveUrlbarProvider";
+const URLBAR_DYNAMIC_TYPE = "zen-tab-archive";
+const SAFE_ICON_RE = /^(https?:|data:image\/|chrome:|page-icon:)/i;
 const RESOURCE_URL = new URL("./", import.meta.url).href;
 
 // Check inactive tabs periodically without waking the CPU unnecessarily.
@@ -55,10 +61,12 @@ class TabArchiveStore {
   #startupDone = false;
   #shuttingDown = false;
   #sweepPromise = null;
+  #urlbarProvider = null;
 
   constructor() {
     this.#registerL10n();
     this.#registerShutdownBlocker();
+    this.#registerUrlbarProvider();
     Services.obs.addObserver(this, "wake_notification");
     Services.obs.addObserver(this, "quit-application-granted");
     Services.prefs.addObserver(PREF_BRANCH, this);
@@ -133,6 +141,10 @@ class TabArchiveStore {
     return Services.prefs.getBoolPref(PREF_BRANCH + "show-auto-toast", true);
   }
 
+  shouldSuggestInUrlbar() {
+    return Services.prefs.getBoolPref(PREF_BRANCH + "urlbar-suggestions", true);
+  }
+
   // --- Localization ----------------------------------------------------------
 
   #registerL10n() {
@@ -157,6 +169,257 @@ class TabArchiveStore {
     } catch (e) {
       console.error("Zen Tab Archive: could not register strings", e);
     }
+  }
+
+  // --- URL Bar Provider ------------------------------------------------------
+
+  #registerUrlbarProvider() {
+    try {
+      if (typeof ChromeUtils?.importESModule !== "function") {
+        return;
+      }
+      const { ProvidersManager } = ChromeUtils.importESModule(
+        "moz-src:///browser/components/urlbar/UrlbarProvidersManager.sys.mjs"
+      );
+      const { UrlbarProvider } = ChromeUtils.importESModule(
+        "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs"
+      );
+      const { UrlbarShared } = ChromeUtils.importESModule(
+        "chrome://browser/content/urlbar/UrlbarShared.mjs"
+      );
+      const { UrlbarResult } = ChromeUtils.importESModule(
+        "chrome://browser/content/urlbar/UrlbarResult.mjs"
+      );
+
+      const manager = ProvidersManager?.getInstanceForSap?.("urlbar");
+      if (!manager || !UrlbarProvider || !UrlbarShared || !UrlbarResult) {
+        return;
+      }
+      if (manager.getProvider?.(URLBAR_PROVIDER_NAME)) {
+        return;
+      }
+
+      const store = this;
+      class ZenTabArchiveUrlbarProvider extends UrlbarProvider {
+        get name() {
+          return URLBAR_PROVIDER_NAME;
+        }
+
+        get type() {
+          return UrlbarShared.PROVIDER_TYPE.PROFILE;
+        }
+
+        getPriority() {
+          return 0;
+        }
+
+        async isActive(queryContext) {
+          if (
+            queryContext.isPrivate ||
+            queryContext.searchMode ||
+            !store.shouldSuggestInUrlbar()
+          ) {
+            return false;
+          }
+          return Boolean(parseUrlbarArchiveQuery(queryContext.searchString));
+        }
+
+        async startQuery(queryContext, addCallback, controller) {
+          await store.load().catch(() => {});
+          if (queryContext.isCancelled) {
+            return;
+          }
+          const win =
+            controller?.browserWindow ??
+            lazy.BrowserWindowTracker.getTopWindow({ private: false });
+          if (!win || win.closed) {
+            return;
+          }
+          const activeWorkspaceId = win.gZenWorkspaces?.activeWorkspace || "";
+          const { isPrefixed, tokens, entries } = matchArchivedEntriesForUrlbar(store.entries, {
+            activeWorkspaceId,
+            searchString: queryContext.searchString,
+          });
+          if (!entries.length) {
+            return;
+          }
+
+          const highlightTokens = tokens.map(t => ({ value: t, lowerCaseValue: t }));
+          const now = Date.now();
+          const maxLen = UrlbarShared.MAX_TEXT_LENGTH || 255;
+
+          entries.forEach((entry, index) => {
+            const title = (entry.title || entry.url || "").slice(0, maxLen);
+            const displayUrl = (
+              UrlbarShared.prepareUrlForDisplay?.(entry.url) ||
+              entry.url ||
+              ""
+            ).slice(0, maxLen);
+            const icon =
+              entry.icon && SAFE_ICON_RE.test(entry.icon)
+                ? entry.icon
+                : UrlbarShared.getIconForUrl?.(entry.url) ||
+                  "chrome://global/skin/icons/defaultFavicon.svg";
+            const age = formatDurationShort(Math.max(0, now - entry.archivedAt));
+            const badgeText = age ? `Archived · ${age}` : "Archived";
+
+            const titleHighlights = highlightTokens.length
+              ? UrlbarShared.getTokenMatches?.(
+                  highlightTokens,
+                  title,
+                  UrlbarShared.HIGHLIGHT.TYPED
+                ) || []
+              : [];
+            const urlHighlights = highlightTokens.length
+              ? UrlbarShared.getTokenMatches?.(
+                  highlightTokens,
+                  displayUrl,
+                  UrlbarShared.HIGHLIGHT.TYPED
+                ) || []
+              : [];
+
+            addCallback(
+              this,
+              new UrlbarResult({
+                type: UrlbarShared.RESULT_TYPE.DYNAMIC,
+                source: UrlbarShared.RESULT_SOURCE.TABS,
+                suggestedIndex: (isPrefixed ? 1 : 2) + index,
+                payload: {
+                  dynamicType: URLBAR_DYNAMIC_TYPE,
+                  archiveId: entry.id,
+                  input: entry.url,
+                  title,
+                  displayUrl,
+                  icon,
+                  badgeText,
+                  titleHighlights,
+                  urlHighlights,
+                },
+              })
+            );
+          });
+        }
+
+        getViewTemplate() {
+          return {
+            attributes: {
+              selectable: true,
+            },
+            children: [
+              {
+                name: "icon",
+                tag: "img",
+                classList: ["urlbarView-favicon"],
+              },
+              {
+                name: "content",
+                tag: "span",
+                classList: ["zen-tab-archive-urlbar-content"],
+                children: [
+                  {
+                    name: "title",
+                    tag: "span",
+                    classList: ["urlbarView-title"],
+                  },
+                  {
+                    name: "sep",
+                    tag: "span",
+                    classList: ["urlbarView-title-separator"],
+                  },
+                  {
+                    name: "url",
+                    tag: "span",
+                    classList: ["urlbarView-url"],
+                  },
+                ],
+              },
+              {
+                name: "badge",
+                tag: "span",
+                classList: ["urlbarView-prettyName", "zen-tab-archive-urlbar-badge"],
+                children: [
+                  {
+                    name: "badgeIcon",
+                    tag: "img",
+                    attributes: {
+                      src: "chrome://browser/skin/zen-icons/save.svg",
+                    },
+                  },
+                  {
+                    name: "badgeText",
+                    tag: "span",
+                  },
+                ],
+              },
+            ],
+          };
+        }
+
+        getViewUpdate(result) {
+          const { title, displayUrl, icon, badgeText, titleHighlights, urlHighlights } =
+            result.payload;
+          const hideUrl = !displayUrl || displayUrl === title;
+          return {
+            icon: {
+              attributes: {
+                src: icon,
+              },
+            },
+            title: {
+              textContent: title,
+              highlights: titleHighlights,
+            },
+            sep: {
+              attributes: {
+                hidden: hideUrl,
+              },
+            },
+            url: {
+              textContent: displayUrl,
+              highlights: urlHighlights,
+              attributes: {
+                dir: "ltr",
+                hidden: hideUrl,
+              },
+            },
+            badgeText: {
+              textContent: badgeText,
+            },
+          };
+        }
+
+        onEngagement(_queryContext, controller, details) {
+          const archiveId = details?.result?.payload?.archiveId;
+          if (!archiveId) {
+            return;
+          }
+          const win =
+            details?.element?.documentGlobal ??
+            controller?.browserWindow ??
+            lazy.BrowserWindowTracker.getTopWindow({ private: false });
+          win?.gBrowser?.selectedBrowser?.focus?.();
+          store
+            .restore([archiveId], { window: win, select: true })
+            .catch(e => console.error("Zen Tab Archive: urlbar restore failed", e));
+        }
+      }
+
+      const provider = new ZenTabArchiveUrlbarProvider();
+      manager.registerProvider(provider);
+      this.#urlbarProvider = { manager, provider };
+    } catch (e) {
+      console.warn("Zen Tab Archive: URL bar suggestions unavailable in this build", e);
+    }
+  }
+
+  #unregisterUrlbarProvider() {
+    if (!this.#urlbarProvider) {
+      return;
+    }
+    try {
+      this.#urlbarProvider.manager?.unregisterProvider?.(this.#urlbarProvider.provider);
+    } catch {}
+    this.#urlbarProvider = null;
   }
 
   // --- Persistence -----------------------------------------------------------
@@ -612,6 +875,7 @@ class TabArchiveStore {
       this.#shuttingDown = true;
       this.#sweepTimer.cancel();
       this.#startupTimer.cancel();
+      this.#unregisterUrlbarProvider();
       Services.obs.removeObserver(this, "wake_notification");
       Services.obs.removeObserver(this, "quit-application-granted");
       Services.prefs.removeObserver(PREF_BRANCH, this);
