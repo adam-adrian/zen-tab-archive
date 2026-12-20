@@ -5,6 +5,8 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  ARCHIVE_RESTRICT_TOKEN,
+  ARCHIVE_RESULT_SOURCE,
   DEFAULT_ARCHIVE_AFTER_MS,
   DEFAULT_RETENTION_MS,
   MIN_ARCHIVE_AFTER_MS,
@@ -17,6 +19,7 @@ import {
   matchArchivedEntriesForUrlbar,
   parseDuration,
   parseUrlbarArchiveQuery,
+  patchUrlbarShared,
   pruneEntries,
   resolveDurationMs,
   resolveSpaceThresholdMs,
@@ -960,17 +963,24 @@ test("parseUrlbarArchiveQuery and matchArchivedEntriesForUrlbar enforce prefixes
     tokens: ["arcade"],
   });
 
-  // Explicit prefixes (@archive, @archived, "arc ")
-  assert.deepEqual(parseUrlbarArchiveQuery("@archive"), {
+  // `@...` outside search mode is deferred to native restrict-keyword dropdown & autofill
+  assert.equal(parseUrlbarArchiveQuery("@"), null);
+  assert.equal(parseUrlbarArchiveQuery("@archive"), null);
+  assert.equal(parseUrlbarArchiveQuery("@archived git"), null);
+
+  // Native Archived search mode accepts empty and 1+ char queries
+  assert.deepEqual(parseUrlbarArchiveQuery("", { inSearchMode: true }), {
     isPrefixed: true,
     query: "",
     tokens: [],
   });
-  assert.deepEqual(parseUrlbarArchiveQuery("@archived git"), {
+  assert.deepEqual(parseUrlbarArchiveQuery("g", { inSearchMode: true }), {
     isPrefixed: true,
-    query: "git",
-    tokens: ["git"],
+    query: "g",
+    tokens: ["g"],
   });
+
+  // Explicit `arc ` prefix also works outside search mode
   assert.deepEqual(parseUrlbarArchiveQuery("arc "), {
     isPrefixed: true,
     query: "",
@@ -1027,10 +1037,11 @@ test("parseUrlbarArchiveQuery and matchArchivedEntriesForUrlbar enforce prefixes
   assert.equal(normal.entries[0].id, "exact-title");
   assert.equal(normal.entries[1].id, "prefix-title");
 
-  // Prefixed "@archive" with empty query returns all matching entries in active Space (up to 8) newest-first
+  // Native Search Mode with empty query returns all matching entries in active Space (up to 8) newest-first
   const prefixedAll = matchArchivedEntriesForUrlbar(entries, {
     activeWorkspaceId: "ws-active",
-    searchString: "@archive",
+    searchString: "",
+    inSearchMode: true,
   });
   assert.equal(prefixedAll.isPrefixed, true);
   assert.deepEqual(
@@ -1038,43 +1049,69 @@ test("parseUrlbarArchiveQuery and matchArchivedEntriesForUrlbar enforce prefixes
     ["url-only", "prefix-title", "extra-1", "exact-title"]
   );
 
-  // Prefixed "@archive github" returns up to 8 (all 4 matching in ws-active, excluding ws-other)
+  // Native Search Mode with query returns up to 8 (all 4 matching in ws-active, excluding ws-other)
   const prefixedQuery = matchArchivedEntriesForUrlbar(entries, {
     activeWorkspaceId: "ws-active",
-    searchString: "@archive github",
+    searchString: "github",
+    inSearchMode: true,
   });
   assert.equal(prefixedQuery.entries.length, 4);
   assert.ok(!prefixedQuery.entries.some(e => e.id === "other-space"));
 
   // Missing activeWorkspaceId returns nothing
   assert.deepEqual(
-    matchArchivedEntriesForUrlbar(entries, { activeWorkspaceId: "", searchString: "@archive" })
-      .entries,
+    matchArchivedEntriesForUrlbar(entries, {
+      activeWorkspaceId: "",
+      searchString: "",
+      inSearchMode: true,
+    }).entries,
     []
   );
 });
 
-test("TabArchive registers UrlbarProvider, serves strictly active-Space results, restores on engagement, and unregisters on quit", async () => {
+test("TabArchive registers native @archived Search Mode and UrlbarProvider, restores on engagement, and cleans up on quit", async () => {
   const registered = new Map();
   let unregistered = 0;
 
   class MockUrlbarProvider {}
   class MockUrlbarResult {
     constructor(opts) {
+      if (!Object.values(MockUrlbarShared.RESULT_SOURCE).includes(opts.source)) {
+        throw new Error(`Invalid result source: ${opts.source}`);
+      }
       Object.assign(this, opts);
     }
   }
+  const baseLocalModes = [{ source: 4, restrict: "%", icon: "tabs.svg" }];
   const MockUrlbarShared = {
     PROVIDER_TYPE: { PROFILE: 2 },
     RESULT_TYPE: { DYNAMIC: 8 },
-    RESULT_SOURCE: { TABS: 4 },
+    RESULT_SOURCE: Object.freeze({ TABS: 4 }),
     HIGHLIGHT: { TYPED: 1 },
     MAX_TEXT_LENGTH: 255,
+    _resultSourceNamesBySource: null,
+    get LOCAL_SEARCH_MODES() {
+      return baseLocalModes;
+    },
+    getResultSourceName(source) {
+      if (!this._resultSourceNamesBySource) {
+        this._resultSourceNamesBySource = new Map(
+          Object.entries(this.RESULT_SOURCE).map(([k, v]) => [v, k.toLowerCase()])
+        );
+      }
+      return this._resultSourceNamesBySource.get(source);
+    },
     prepareUrlForDisplay: url => url.replace(/^https?:\/\//, ""),
     getIconForUrl: url => `page-icon:${url}`,
     getTokenMatches: (tokens, str) => {
       const idx = str.toLowerCase().indexOf(tokens[0]?.lowerCaseValue || "");
       return idx >= 0 ? [[idx, tokens[0].lowerCaseValue.length]] : [];
+    },
+  };
+  const tokenizerMap = new Map([["%", ["Tabs"]]]);
+  const MockUrlbarTokenizer = {
+    async getL10nRestrictKeywords() {
+      return tokenizerMap;
     },
   };
   const mockManager = {
@@ -1091,7 +1128,6 @@ test("TabArchive registers UrlbarProvider, serves strictly active-Space results,
 
   const h = await createStoreHarness({});
   try {
-    // Re-import with ChromeUtils.importESModule providing mock Urlbar modules
     const prevImport = globalThis.ChromeUtils.importESModule;
     globalThis.ChromeUtils.importESModule = uri => {
       if (uri.includes("UrlbarProvidersManager")) {
@@ -1106,6 +1142,9 @@ test("TabArchive registers UrlbarProvider, serves strictly active-Space results,
       if (uri.includes("UrlbarResult")) {
         return { UrlbarResult: MockUrlbarResult };
       }
+      if (uri.includes("UrlbarTokenizer")) {
+        return { UrlbarTokenizer: MockUrlbarTokenizer };
+      }
       throw new Error(`Unexpected module: ${uri}`);
     };
 
@@ -1117,17 +1156,67 @@ test("TabArchive registers UrlbarProvider, serves strictly active-Space results,
       const provider = registered.get("ZenTabArchiveUrlbarProvider");
       assert.ok(provider, "Urlbar provider should be registered");
 
+      // Native Search Mode registration on UrlbarShared + UrlbarTokenizer
+      assert.equal(MockUrlbarShared.RESULT_SOURCE.ARCHIVED, ARCHIVE_RESULT_SOURCE);
+      assert.equal(MockUrlbarShared.getResultSourceName(ARCHIVE_RESULT_SOURCE), "archived");
+      assert.ok(
+        MockUrlbarShared.LOCAL_SEARCH_MODES.some(
+          m => m.source === ARCHIVE_RESULT_SOURCE && m.restrict === ARCHIVE_RESTRICT_TOKEN
+        )
+      );
+      const kwMap = await MockUrlbarTokenizer.getL10nRestrictKeywords();
+      assert.deepEqual(kwMap.get(ARCHIVE_RESTRICT_TOKEN), ["Archived"]);
+
+      // Window-realm patchUrlbarShared + unpatch sanity check
+      const windowShared = {
+        RESULT_SOURCE: Object.freeze({ TABS: 4 }),
+        get LOCAL_SEARCH_MODES() {
+          return baseLocalModes;
+        },
+      };
+      const unpatchWindow = patchUrlbarShared(windowShared, () => true);
+      assert.equal(windowShared.RESULT_SOURCE.ARCHIVED, ARCHIVE_RESULT_SOURCE);
+      assert.equal(windowShared.LOCAL_SEARCH_MODES.length, 2);
+      unpatchWindow();
+      assert.equal(windowShared.RESULT_SOURCE.ARCHIVED, undefined);
+      assert.equal(windowShared.LOCAL_SEARCH_MODES.length, 1);
+
       // isActive checks
       assert.equal(await provider.isActive({ isPrivate: false, searchString: "zen" }), true);
-      assert.equal(await provider.isActive({ isPrivate: false, searchString: "@archive" }), true);
-      assert.equal(await provider.isActive({ isPrivate: true, searchString: "@archive" }), false);
+      assert.equal(await provider.isActive({ isPrivate: false, searchString: "@archived" }), false);
+      assert.equal(
+        await provider.isActive({
+          isPrivate: false,
+          searchMode: { source: ARCHIVE_RESULT_SOURCE },
+          searchString: "",
+        }),
+        true
+      );
+      assert.equal(
+        await provider.isActive({
+          isPrivate: true,
+          searchMode: { source: ARCHIVE_RESULT_SOURCE },
+          searchString: "",
+        }),
+        false
+      );
       assert.equal(
         await provider.isActive({ isPrivate: false, searchMode: { source: 1 }, searchString: "zen" }),
         false
       );
       h.prefs.set("zen.tab-archive.urlbar-suggestions", false);
-      assert.equal(await provider.isActive({ isPrivate: false, searchString: "@archive" }), false);
+      assert.equal(
+        await provider.isActive({
+          isPrivate: false,
+          searchMode: { source: ARCHIVE_RESULT_SOURCE },
+          searchString: "",
+        }),
+        false
+      );
+      assert.equal(MockUrlbarShared.LOCAL_SEARCH_MODES.length, 1);
+      assert.equal((await MockUrlbarTokenizer.getL10nRestrictKeywords()).has(ARCHIVE_RESTRICT_TOKEN), false);
       h.prefs.set("zen.tab-archive.urlbar-suggestions", true);
+      assert.equal((await MockUrlbarTokenizer.getL10nRestrictKeywords()).has(ARCHIVE_RESTRICT_TOKEN), true);
 
       // Populate entries across two Spaces
       const restoredCalls = [];
@@ -1156,16 +1245,23 @@ test("TabArchive registers UrlbarProvider, serves strictly active-Space results,
         }),
       ]);
 
+      // Query in native Archived Search Mode: uses ARCHIVE_RESULT_SOURCE and sets heuristic on top match
       const emitted = [];
       await provider.startQuery(
-        { isPrivate: false, isCancelled: false, searchString: "@archive zen" },
+        {
+          isPrivate: false,
+          canceled: false,
+          searchMode: { source: ARCHIVE_RESULT_SOURCE },
+          searchString: "zen",
+        },
         (_prov, result) => emitted.push(result),
         { browserWindow: win }
       );
       assert.equal(emitted.length, 1);
+      assert.equal(emitted[0].source, ARCHIVE_RESULT_SOURCE);
+      assert.equal(emitted[0].heuristic, true);
+      assert.equal(emitted[0].suggestedIndex, undefined);
       assert.equal(emitted[0].payload.archiveId, "in-ws1");
-      assert.equal(emitted[0].suggestedIndex, 1);
-      // Unsafe javascript: icon falls back to page-icon:
       assert.equal(emitted[0].payload.icon, "page-icon:https://docs.zen-browser.app/");
       assert.deepEqual(emitted[0].payload.titleHighlights, [[0, 3]]);
 
@@ -1180,16 +1276,17 @@ test("TabArchive registers UrlbarProvider, serves strictly active-Space results,
         result: emitted[0],
         element: { documentGlobal: win },
       });
-      // Wait for queued restore promise
       await new Promise(r => setTimeout(r, 20));
       assert.equal(restoredCalls.length, 1);
       assert.deepEqual(restoredCalls[0].ids, ["in-ws1"]);
       assert.equal(restoredCalls[0].opts.select, true);
       assert.equal(TabArchive.get("in-ws1"), null);
 
-      // quit-application-granted unregisters provider cleanly
+      // quit-application-granted unregisters provider and restores UrlbarShared + UrlbarTokenizer
       TabArchive.observe(null, "quit-application-granted", "");
       assert.equal(unregistered, 1);
+      assert.equal(MockUrlbarShared.RESULT_SOURCE.ARCHIVED, undefined);
+      assert.equal(MockUrlbarShared.LOCAL_SEARCH_MODES.length, 1);
     } finally {
       globalThis.ChromeUtils.importESModule = prevImport;
     }

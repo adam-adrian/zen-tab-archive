@@ -21,12 +21,14 @@ const BASE_RES = import.meta.url.startsWith("chrome://sine/")
 
 const { TabArchive } = ChromeUtils.importESModule(`${BASE_RES}TabArchive.sys.mjs`);
 const {
+  ARCHIVE_RESULT_SOURCE,
   MIN_ARCHIVE_AFTER_MS,
   WORKSPACE_DURATION_PRESETS,
   computeAutoArchiveRemainingMs,
   formatDurationShort,
   isBlankOrInternalUrl,
   parseDuration,
+  patchUrlbarShared,
   selectAutoArchiveCandidates,
 } = ChromeUtils.importESModule(`${BASE_RES}ArchiveLogic.mjs`);
 
@@ -1919,6 +1921,32 @@ function step(name, fn) {
   }
 }
 
+async function setupUrlbarSearchMode() {
+  try {
+    const { UrlbarShared } = await import("chrome://browser/content/urlbar/UrlbarShared.mjs");
+    const unpatch = patchUrlbarShared(UrlbarShared, () => TabArchive.shouldSuggestInUrlbar());
+    const onSearchModeChanged = () => {
+      if (window.gURLBar?.searchMode?.source === ARCHIVE_RESULT_SOURCE && window.gURLBar.inputField) {
+        document.l10n.setAttributes(
+          window.gURLBar.inputField,
+          "zen-tab-archive-urlbar-placeholder"
+        );
+      }
+    };
+    window.gURLBar?.addEventListener("searchmodechanged", onSearchModeChanged);
+    window.addEventListener(
+      "unload",
+      () => {
+        window.gURLBar?.removeEventListener("searchmodechanged", onSearchModeChanged);
+        unpatch();
+      },
+      { once: true }
+    );
+  } catch (e) {
+    console.warn("Zen Tab Archive: could not register window URL bar search mode", e);
+  }
+}
+
 async function init() {
   // Mark as optional so missing translations in non-en-US app locales fall back
   // per-key to en-US without rejecting the browser's primary locale bundle.
@@ -1926,6 +1954,7 @@ async function init() {
   step("styles", loadStyles);
   step("activity tracking", trackTabActivity);
   step("library", setupLibrarySection);
+  step("urlbar search mode", setupUrlbarSearchMode);
   step("keys", setupCommandsAndKeys);
   step("menu bar", setupMenubar);
   step("tab context menu", setupTabContextMenu);

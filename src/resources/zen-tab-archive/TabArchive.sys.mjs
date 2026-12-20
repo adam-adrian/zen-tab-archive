@@ -6,6 +6,9 @@
  */
 
 import {
+  ARCHIVE_RESTRICT_TOKEN,
+  ARCHIVE_RESULT_SOURCE,
+  ARCHIVE_SEARCH_MODE_KEYWORDS,
   DEFAULT_ARCHIVE_AFTER_MS,
   DEFAULT_RETENTION_MS,
   MIN_ARCHIVE_AFTER_MS,
@@ -15,6 +18,7 @@ import {
   matchArchivedEntriesForUrlbar,
   parseDuration,
   parseUrlbarArchiveQuery,
+  patchUrlbarShared,
   pruneEntries,
   resolveDurationMs,
   resolveSpaceThresholdMs,
@@ -190,6 +194,12 @@ class TabArchiveStore {
       const { UrlbarResult } = ChromeUtils.importESModule(
         "chrome://browser/content/urlbar/UrlbarResult.mjs"
       );
+      let UrlbarTokenizer = null;
+      try {
+        ({ UrlbarTokenizer } = ChromeUtils.importESModule(
+          "moz-src:///browser/components/urlbar/UrlbarTokenizer.sys.mjs"
+        ));
+      } catch {}
 
       const manager = ProvidersManager?.getInstanceForSap?.("urlbar");
       if (!manager || !UrlbarProvider || !UrlbarShared || !UrlbarResult) {
@@ -200,6 +210,32 @@ class TabArchiveStore {
       }
 
       const store = this;
+      const unpatchShared = patchUrlbarShared(UrlbarShared, () => store.shouldSuggestInUrlbar());
+
+      // Hook UrlbarTokenizer so `@` dropdown & `@ar`/`@archive` autofill offer
+      // `@archived` natively alongside @tabs, @bookmarks, @history, @actions, @spaces.
+      let unpatchTokenizer = () => {};
+      if (typeof UrlbarTokenizer?.getL10nRestrictKeywords === "function") {
+        const origGetKeywords = UrlbarTokenizer.getL10nRestrictKeywords.bind(UrlbarTokenizer);
+        UrlbarTokenizer.getL10nRestrictKeywords = async () => {
+          const map = await origGetKeywords();
+          if (map instanceof Map) {
+            if (store.shouldSuggestInUrlbar()) {
+              map.set(ARCHIVE_RESTRICT_TOKEN, [...ARCHIVE_SEARCH_MODE_KEYWORDS]);
+            } else {
+              map.delete(ARCHIVE_RESTRICT_TOKEN);
+            }
+          }
+          return map;
+        };
+        unpatchTokenizer = () => {
+          UrlbarTokenizer.getL10nRestrictKeywords = origGetKeywords;
+          origGetKeywords()
+            .then(map => map?.delete?.(ARCHIVE_RESTRICT_TOKEN))
+            .catch(() => {});
+        };
+      }
+
       class ZenTabArchiveUrlbarProvider extends UrlbarProvider {
         get name() {
           return URLBAR_PROVIDER_NAME;
@@ -214,11 +250,14 @@ class TabArchiveStore {
         }
 
         async isActive(queryContext) {
-          if (
-            queryContext.isPrivate ||
-            queryContext.searchMode ||
-            !store.shouldSuggestInUrlbar()
-          ) {
+          if (queryContext.isPrivate || !store.shouldSuggestInUrlbar()) {
+            return false;
+          }
+          const inSearchMode = queryContext.searchMode?.source === ARCHIVE_RESULT_SOURCE;
+          if (inSearchMode) {
+            return true;
+          }
+          if (queryContext.searchMode) {
             return false;
           }
           return Boolean(parseUrlbarArchiveQuery(queryContext.searchString));
@@ -226,7 +265,7 @@ class TabArchiveStore {
 
         async startQuery(queryContext, addCallback, controller) {
           await store.load().catch(() => {});
-          if (queryContext.isCancelled) {
+          if (queryContext.canceled) {
             return;
           }
           const win =
@@ -236,9 +275,11 @@ class TabArchiveStore {
             return;
           }
           const activeWorkspaceId = win.gZenWorkspaces?.activeWorkspace || "";
+          const inSearchMode = queryContext.searchMode?.source === ARCHIVE_RESULT_SOURCE;
           const { isPrefixed, tokens, entries } = matchArchivedEntriesForUrlbar(store.entries, {
             activeWorkspaceId,
             searchString: queryContext.searchString,
+            inSearchMode,
           });
           if (!entries.length) {
             return;
@@ -278,12 +319,20 @@ class TabArchiveStore {
                 ) || []
               : [];
 
+            const heuristic = inSearchMode && index === 0 && tokens.length > 0;
+            const suggestedIndex = heuristic
+              ? undefined
+              : inSearchMode
+                ? index
+                : (isPrefixed ? 1 : 2) + index;
+
             addCallback(
               this,
               new UrlbarResult({
                 type: UrlbarShared.RESULT_TYPE.DYNAMIC,
-                source: UrlbarShared.RESULT_SOURCE.TABS,
-                suggestedIndex: (isPrefixed ? 1 : 2) + index,
+                source: inSearchMode ? ARCHIVE_RESULT_SOURCE : UrlbarShared.RESULT_SOURCE.TABS,
+                heuristic,
+                suggestedIndex,
                 payload: {
                   dynamicType: URLBAR_DYNAMIC_TYPE,
                   archiveId: entry.id,
@@ -406,7 +455,7 @@ class TabArchiveStore {
 
       const provider = new ZenTabArchiveUrlbarProvider();
       manager.registerProvider(provider);
-      this.#urlbarProvider = { manager, provider };
+      this.#urlbarProvider = { manager, provider, unpatchShared, unpatchTokenizer };
     } catch (e) {
       console.warn("Zen Tab Archive: URL bar suggestions unavailable in this build", e);
     }
@@ -418,6 +467,8 @@ class TabArchiveStore {
     }
     try {
       this.#urlbarProvider.manager?.unregisterProvider?.(this.#urlbarProvider.provider);
+      this.#urlbarProvider.unpatchTokenizer?.();
+      this.#urlbarProvider.unpatchShared?.();
     } catch {}
     this.#urlbarProvider = null;
   }

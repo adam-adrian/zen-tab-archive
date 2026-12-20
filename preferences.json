@@ -104,7 +104,7 @@
   },
   {
     "property": "zen.tab-archive.urlbar-suggestions",
-    "label": "Suggest archived tabs from the current Space in the URL bar (or type @archive)",
+    "label": "Suggest archived tabs from the current Space in the URL bar (or type @archived)",
     "type": "checkbox",
     "defaultValue": true
   },

@@ -102,3 +102,8 @@ zen-tab-archive-toast-failed = Could not save archived tabs
 zen-tab-archive-toast-restore-failed = Could not restore archived tab
 zen-tab-archive-toast-save-failed = Could not save archive changes
 zen-tab-archive-toast-load-failed = Could not load archived tabs
+
+urlbar-search-mode-archived = Archived
+zen-tab-archive-urlbar-placeholder =
+    .placeholder = Search archived tabs in this Space
+    .aria-label = Search archived tabs in this Space

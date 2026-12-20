@@ -447,30 +447,99 @@ export function computeAutoArchiveRemainingMs(targetDesc, allDescriptors, option
   return Math.max(0, latestArchiveAt - options.now);
 }
 
-// --- URL Bar Matching --------------------------------------------------------
+// --- URL Bar Matching & Native Search Mode -----------------------------------
 
-const URLBAR_PREFIX_RE = /^(?:@archived?(?:\s+|$)|arc\s+)/i;
-const URLBAR_PROTOCOL_RE = /^[a-z][a-z0-9+.-]*:/i;
-
+export const ARCHIVE_RESULT_SOURCE = 99;
+export const ARCHIVE_RESTRICT_TOKEN = "~";
+export const ARCHIVE_SEARCH_MODE_KEYWORDS = Object.freeze(["Archived"]);
 export const URLBAR_MIN_QUERY_LENGTH = 2;
 export const URLBAR_MAX_RESULTS = 3;
 export const URLBAR_MAX_PREFIXED_RESULTS = 8;
 
+const URLBAR_PREFIX_RE = /^arc\s+/i;
+const URLBAR_PROTOCOL_RE = /^[a-z][a-z0-9+.-]*:/i;
+
+/**
+ * Registers the Archived local search mode on a realm's `UrlbarShared` module
+ * (must be called in both the shared system global and each browser window
+ * realm because `chrome://` ES modules are instantiated per global).
+ * Returns a cleanup function that restores `UrlbarShared`.
+ *
+ * @param {object} UrlbarShared
+ * @param {() => boolean} isEnabled
+ * @returns {() => void}
+ */
+export function patchUrlbarShared(UrlbarShared, isEnabled) {
+  if (!UrlbarShared || UrlbarShared.__zenTabArchivePatched) {
+    return () => {};
+  }
+  const origResultSource = UrlbarShared.RESULT_SOURCE;
+  const origLocalModesDesc = Object.getOwnPropertyDescriptor(UrlbarShared, "LOCAL_SEARCH_MODES");
+  if (!origResultSource || !origLocalModesDesc?.get) {
+    return () => {};
+  }
+
+  UrlbarShared.RESULT_SOURCE = Object.freeze({
+    ...origResultSource,
+    ARCHIVED: ARCHIVE_RESULT_SOURCE,
+  });
+  UrlbarShared._resultSourceNamesBySource = null;
+
+  Object.defineProperty(UrlbarShared, "LOCAL_SEARCH_MODES", {
+    configurable: true,
+    enumerable: origLocalModesDesc.enumerable ?? true,
+    get() {
+      const base = origLocalModesDesc.get.call(this);
+      if (!isEnabled()) {
+        return base;
+      }
+      return [
+        ...base,
+        {
+          source: ARCHIVE_RESULT_SOURCE,
+          restrict: ARCHIVE_RESTRICT_TOKEN,
+          icon: "chrome://browser/skin/zen-icons/save.svg",
+          pref: "shortcuts.tabs",
+          telemetryLabel: "archived",
+          uiLabel: "urlbar-search-mode-archived",
+        },
+      ];
+    },
+  });
+  UrlbarShared.__zenTabArchivePatched = true;
+
+  return () => {
+    try {
+      UrlbarShared.RESULT_SOURCE = origResultSource;
+      UrlbarShared._resultSourceNamesBySource = null;
+      Object.defineProperty(UrlbarShared, "LOCAL_SEARCH_MODES", origLocalModesDesc);
+      delete UrlbarShared.__zenTabArchivePatched;
+    } catch {}
+  };
+}
+
 /**
  * Parses a URL bar search string for archived tab suggestions.
- * Supports explicit prefixes (`@archive`, `@archived`, `arc `) as well as
- * normal queries (at least 2 characters, excluding explicit URL protocols).
- * Returns null if the query should not trigger archived suggestions.
+ * In native Archived search mode (`inSearchMode: true`), even an empty or
+ * 1-char query returns results. Outside search mode, `@...` inputs are left
+ * to Zen/Firefox's native restrict-keyword dropdown and autofill, while `arc `
+ * and normal 2+ char non-protocol queries trigger archived suggestions.
  *
  * @param {unknown} rawSearchString
+ * @param {{ inSearchMode?: boolean }} [options]
  * @returns {{ isPrefixed: boolean, query: string, tokens: string[] }|null}
  */
-export function parseUrlbarArchiveQuery(rawSearchString) {
+export function parseUrlbarArchiveQuery(rawSearchString, { inSearchMode = false } = {}) {
   if (typeof rawSearchString !== "string") {
     return null;
   }
+  if (inSearchMode) {
+    const query = rawSearchString.trim().toLowerCase();
+    const tokens = query ? query.split(/\s+/).filter(Boolean) : [];
+    return { isPrefixed: true, query, tokens };
+  }
   const trimmedStart = rawSearchString.trimStart();
-  if (!trimmedStart) {
+  if (!trimmedStart || trimmedStart.startsWith("@")) {
     return null;
   }
   const prefixMatch = trimmedStart.match(URLBAR_PREFIX_RE);
@@ -498,6 +567,7 @@ export function parseUrlbarArchiveQuery(rawSearchString) {
  * @param {{
  *   activeWorkspaceId: string|null|undefined,
  *   searchString: string,
+ *   inSearchMode?: boolean,
  *   maxResults?: number,
  *   maxPrefixedResults?: number,
  * }} options
@@ -508,11 +578,12 @@ export function matchArchivedEntriesForUrlbar(
   {
     activeWorkspaceId,
     searchString,
+    inSearchMode = false,
     maxResults = URLBAR_MAX_RESULTS,
     maxPrefixedResults = URLBAR_MAX_PREFIXED_RESULTS,
   }
 ) {
-  const parsed = parseUrlbarArchiveQuery(searchString);
+  const parsed = parseUrlbarArchiveQuery(searchString, { inSearchMode });
   if (!parsed || !activeWorkspaceId || !Array.isArray(entries) || !entries.length) {
     return { isPrefixed: Boolean(parsed?.isPrefixed), tokens: parsed?.tokens ?? [], entries: [] };
   }
