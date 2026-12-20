@@ -1,0 +1,59 @@
+# Zen Tab Archive
+
+Arc-style auto-archiving for inactive tabs in [Zen Browser](https://zen-browser.app/), with a native **Archived** section in Zen Library.
+
+Built for [Sine](https://github.com/CosmoCreeper/Sine) (and compatible with `fx-autoconfig`).
+
+## Features
+
+- **Automatic archiving**: Inactive unpinned tabs are automatically archived after a configurable duration (default **12 hours**, matching Arc).
+- **Safe exclusions**: Never auto-archives the active tab, pinned tabs, Essentials, tabs inside Zen Folders, live folder items, Glance tabs, private windows, blank/newtab pages, or (by default) tabs playing audio / Picture-in-Picture.
+- **Arc-style split view handling**: A split view is treated as one unit—none of its tabs are auto-archived while any tab in the split is active, pinned, audible, or recently accessed. Once every tab in the split exceeds the inactivity threshold, all of them are archived together.
+- **Full SessionStore state**: Saves full tab state (including back/forward history, container, and Space) in `<profile>/zen-tab-archive.json` so restored tabs come back intact across restarts.
+- **Native Zen Library tab**: Adds an **Archived** section to Zen Library with search, Space & Source (auto/manual) filters, date grouping, middle-click/Ctrl-click background restore, context menu actions, and an animated archive box icon.
+- **Manual archiving & Undo**: Right-click any tab (or multi-selection) and choose **Archive Tab**, or press `Alt+Shift+A` (customizable in `about:keyboard`). Both manual and auto-archiving offer an Undo toast.
+- **Configurable in Sine Settings**:
+  - Enable/disable auto-archive
+  - Inactivity threshold (`1h` to `30d`, or custom duration like `30m` / `2d`)
+  - Remove entry on restore (auto-clear on/off)
+  - Retention auto-prune period (`7d` to `365d`, `never`, or custom)
+  - Skip audible/PiP tabs, switch to restored tab, auto-archive toast toggle
+
+## Installation
+
+### With Sine
+
+1. In Sine settings, enable **Enable installing JS from unofficial sources**.
+2. Install this repository from Sine (via GitHub repository URL) and restart Zen.
+3. Configure options directly in **Settings > Sine > Zen Tab Archive** (all preferences also live under `zen.tab-archive.*` in `about:config`).
+
+### Local Development / Testing in Sine
+
+Copy or symlink this folder into `<your-zen-profile>/chrome/sine-mods/zen-tab-archive`, register the mod entry from `theme.json` in `chrome/sine-mods/mods.json`, and restart Zen.
+
+In Browser Console, `window.gZenTabArchive` exposes helpers including `gZenTabArchive.sweepNow()` and `gZenTabArchive.store`.
+
+## Preferences (`about:config`)
+
+| Preference | Default | Description |
+| --- | --- | --- |
+| `zen.tab-archive.enabled` | `true` | Enable background auto-archiving |
+| `zen.tab-archive.archive-after` | `12h` | Preset inactivity threshold (`1h`, `3h`, `6h`, `12h`, `24h`, `3d`, `7d`, `14d`, `30d`, `custom`) |
+| `zen.tab-archive.custom-archive-after` | `12h` | Custom duration when `archive-after` is `custom` (e.g. `30m`, `2d`) |
+| `zen.tab-archive.remove-on-restore` | `true` | Remove archived entry automatically when restored |
+| `zen.tab-archive.retention` | `30d` | Auto-prune entries older than this (`7d`, `14d`, `30d`, `90d`, `180d`, `365d`, `never`, `custom`) |
+| `zen.tab-archive.custom-retention` | `30d` | Custom retention period when `retention` is `custom` |
+| `zen.tab-archive.skip-audible` | `true` | Skip tabs playing audio or Picture-in-Picture during auto-archive |
+| `zen.tab-archive.select-on-restore` | `true` | Switch focus to the tab when restored from Library |
+| `zen.tab-archive.show-auto-toast` | `true` | Show a toast with Undo when tabs are auto-archived |
+
+## Development
+
+```bash
+npm test      # Run unit tests (Node built-in test runner)
+npm run sprite # Regenerate the 36-frame Zen Library icon sprite
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

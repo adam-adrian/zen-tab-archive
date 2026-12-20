@@ -1,0 +1,16 @@
+{
+  "id": "zen-tab-archive",
+  "name": "Zen Tab Archive",
+  "description": "Arc-style auto-archiving for inactive tabs in Zen Browser, with a dedicated Archived section in Zen Library.",
+  "author": "adam-adrian",
+  "version": "0.1.0",
+  "tags": ["tabs", "archive", "productivity", "library"],
+  "preferences": "preferences.json",
+  "createdAt": "2026-12-20",
+  "updatedAt": "2026-12-20",
+  "scripts": {
+    "src/JS/zen-tab-archive.uc.mjs": {
+      "include": ["chrome://browser/content/browser.xhtml"]
+    }
+  }
+}

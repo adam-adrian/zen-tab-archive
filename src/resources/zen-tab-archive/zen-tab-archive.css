@@ -1,0 +1,116 @@
+/* Zen Tab Archive */
+
+/* --- Library section icon & rows ----------------------------------------- */
+
+[data-section="archived"] :is(.zen-library-tab-icon-image, .empty-state-icon-image) {
+  background-image: url("archive-sprite.svg");
+}
+
+.zen-tab-archive-row-icon {
+  position: relative;
+  display: flex;
+  flex: none;
+}
+
+.zen-tab-archive-row-pin {
+  position: absolute;
+  bottom: -4px;
+  inset-inline-end: -5px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background:
+    url("chrome://browser/skin/zen-icons/pin.svg") center / 7px no-repeat,
+    light-dark(white, rgb(58, 58, 58));
+  -moz-context-properties: fill;
+  fill: currentColor;
+  box-shadow: 0 0 2px rgba(0, 0, 0, 0.3);
+}
+
+.zen-tab-archive-row .zen-library-row-subtitle {
+  display: flex;
+  gap: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+
+  & > span {
+    flex: none;
+  }
+
+  & .zen-tab-archive-host,
+  & .zen-tab-archive-age,
+  & .zen-tab-archive-space {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+.zen-tab-archive-when {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.zen-tab-archive-age {
+  display: none;
+}
+
+.zen-tab-archive-row:is(:hover, [menu-open]) {
+  & .zen-tab-archive-host,
+  & .zen-tab-archive-when,
+  & .zen-tab-archive-sep,
+  & .zen-tab-archive-space {
+    display: none;
+  }
+
+  & .zen-tab-archive-age {
+    display: inline;
+  }
+}
+
+.zen-tab-archive-row:focus-visible {
+  outline: 2px solid var(--zen-accent-button-color);
+  outline-offset: -2px;
+}
+
+/* --- Toasts -------------------------------------------------------------- */
+
+#zen-toast-container:has(label[data-l10n-id^="zen-tab-archive-toast-"]) {
+  width: 0;
+
+  & > .zen-toast:has(label[data-l10n-id^="zen-tab-archive-toast-"]) {
+    position: relative;
+    margin-bottom: var(--zen-space-8);
+    max-width: calc(100vw - 2 * var(--zen-toast-spacing));
+  }
+}
+
+#zen-toast-container .zen-toast > button[id^="zen-tab-archive-toast-"] {
+  appearance: none;
+  border: none;
+  border-radius: var(--zen-border-radius-8);
+  background: var(--zen-toast-shortcut-background);
+  color: inherit;
+  font: inherit;
+  font-size: var(--zen-font-size-12);
+  width: max-content;
+
+  &::before,
+  & .button-icon {
+    display: none;
+  }
+
+  & .button-text {
+    display: flex;
+    margin: 0;
+  }
+
+  &:hover {
+    background: color-mix(in srgb, currentColor 20%, transparent);
+  }
+
+  &:active {
+    background: color-mix(in srgb, currentColor 28%, transparent);
+  }
+}

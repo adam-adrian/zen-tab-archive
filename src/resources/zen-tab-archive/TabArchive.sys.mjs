@@ -1,0 +1,421 @@
+/* Zen Tab Archive: shared archive store, retention pruner, and auto-archive scheduler.
+ *
+ * One singleton instance is shared across every browser window. Archived tabs
+ * (with full SessionStore state) are stored in <profile>/zen-tab-archive.json
+ * so they survive restarts.
+ */
+
+import {
+  DEFAULT_ARCHIVE_AFTER_MS,
+  DEFAULT_RETENTION_MS,
+  MIN_ARCHIVE_AFTER_MS,
+  MS,
+  byArchivedAtDesc,
+  pruneEntries,
+  resolveDurationMs,
+  validEntry,
+} from "./ArchiveLogic.mjs";
+
+const lazy = {};
+ChromeUtils.defineESModuleGetters(lazy, {
+  BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
+  PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+});
+
+const FILE_NAME = "zen-tab-archive.json";
+const FILE_VERSION = 1;
+const PREF_BRANCH = "zen.tab-archive.";
+const CHANGED_TOPIC = "zen-tab-archive-changed";
+const L10N_SOURCE = "zen-tab-archive";
+const L10N_LOCALES = ["en-US"];
+const RESOURCE_URL = new URL("./", import.meta.url).href;
+
+// Check inactive tabs periodically without waking the CPU unnecessarily.
+const DEFAULT_SWEEP_INTERVAL_MS = 5 * MS.m;
+const MIN_SWEEP_INTERVAL_MS = 30 * 1000;
+const STARTUP_SWEEP_DELAY_MS = 5 * 1000;
+
+class TabArchiveStore {
+  /** @type {object[]} Sorted newest archivedAt first */
+  entries = [];
+  #path = PathUtils.join(PathUtils.profileDir, FILE_NAME);
+  #loaded = null;
+  #dirty = false;
+  #queue = Promise.resolve();
+  #windows = new Map();
+  #sweepTimer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+  #startupTimer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+  #startupDone = false;
+  #shuttingDown = false;
+  #sweeping = false;
+
+  constructor() {
+    this.#registerL10n();
+    Services.obs.addObserver(this, "wake_notification");
+    Services.obs.addObserver(this, "quit-application-granted");
+    Services.prefs.addObserver(PREF_BRANCH, this);
+    this.#rescheduleTimer();
+  }
+
+  get resourceURL() {
+    return RESOURCE_URL;
+  }
+
+  get changedTopic() {
+    return CHANGED_TOPIC;
+  }
+
+  get prefBranch() {
+    return PREF_BRANCH;
+  }
+
+  // --- Preferences -----------------------------------------------------------
+
+  isAutoArchiveEnabled() {
+    return Services.prefs.getBoolPref(PREF_BRANCH + "enabled", true);
+  }
+
+  getThresholdMs() {
+    const prefValue = Services.prefs.getStringPref(PREF_BRANCH + "archive-after", "12h");
+    const customValue = Services.prefs.getStringPref(PREF_BRANCH + "custom-archive-after", "12h");
+    return resolveDurationMs(prefValue, customValue, DEFAULT_ARCHIVE_AFTER_MS, {
+      allowNever: false,
+      minMs: MIN_ARCHIVE_AFTER_MS,
+    });
+  }
+
+  getRetentionMs() {
+    const prefValue = Services.prefs.getStringPref(PREF_BRANCH + "retention", "30d");
+    const customValue = Services.prefs.getStringPref(PREF_BRANCH + "custom-retention", "30d");
+    return resolveDurationMs(prefValue, customValue, DEFAULT_RETENTION_MS, {
+      allowNever: true,
+      minMs: MS.h,
+    });
+  }
+
+  shouldRemoveOnRestore() {
+    return Services.prefs.getBoolPref(PREF_BRANCH + "remove-on-restore", true);
+  }
+
+  shouldSkipAudible() {
+    return Services.prefs.getBoolPref(PREF_BRANCH + "skip-audible", true);
+  }
+
+  shouldSelectOnRestore() {
+    return Services.prefs.getBoolPref(PREF_BRANCH + "select-on-restore", true);
+  }
+
+  shouldShowAutoToast() {
+    return Services.prefs.getBoolPref(PREF_BRANCH + "show-auto-toast", true);
+  }
+
+  // --- Localization ----------------------------------------------------------
+
+  #registerL10n() {
+    try {
+      const registry = L10nRegistry.getInstance();
+      if (registry.hasSource(L10N_SOURCE)) {
+        return;
+      }
+      registry.registerSources([
+        new L10nFileSource(L10N_SOURCE, "app", L10N_LOCALES, `${RESOURCE_URL}locales/{locale}/`),
+      ]);
+    } catch (e) {
+      console.error("Zen Tab Archive: could not register strings", e);
+    }
+  }
+
+  // --- Persistence -----------------------------------------------------------
+
+  load() {
+    this.#loaded ??= (async () => {
+      try {
+        const data = await IOUtils.readJSON(this.#path);
+        if (
+          data?.version > FILE_VERSION ||
+          !Array.isArray(data?.entries) ||
+          !data.entries.every(validEntry)
+        ) {
+          throw new Error(`Invalid or unsupported ${FILE_NAME}`);
+        }
+        this.entries = [...data.entries].sort(byArchivedAtDesc);
+      } catch (e) {
+        if (e.name !== "NotFoundError") {
+          this.#loaded = null;
+          throw e;
+        }
+      }
+    })();
+    return this.#loaded;
+  }
+
+  async #save(entries) {
+    const data = { version: FILE_VERSION, entries };
+    await IOUtils.writeJSON(this.#path, data, { tmpPath: `${this.#path}.tmp` });
+    this.#dirty = false;
+  }
+
+  async #commit(entries, { ignoreWriteFailure = false } = {}) {
+    const sorted = [...entries].sort(byArchivedAtDesc);
+    try {
+      await this.#save(sorted);
+    } catch (e) {
+      if (!ignoreWriteFailure) {
+        throw e;
+      }
+      this.#dirty = true;
+      console.error("Zen Tab Archive: will retry saving archive", e);
+    }
+    this.entries = sorted;
+    Services.obs.notifyObservers(null, CHANGED_TOPIC);
+  }
+
+  #enqueue(fn) {
+    const run = this.#queue.then(fn, fn);
+    this.#queue = run.catch(() => {});
+    return run;
+  }
+
+  // --- CRUD & Pruning --------------------------------------------------------
+
+  get(id) {
+    return this.entries.find(entry => entry.id === id) ?? null;
+  }
+
+  add(entries) {
+    return this.#enqueue(async () => {
+      await this.load();
+      const ids = new Set(this.entries.map(entry => entry.id));
+      for (const entry of entries) {
+        if (!validEntry(entry) || ids.has(entry.id)) {
+          throw new Error("Invalid or duplicate archive entry");
+        }
+        ids.add(entry.id);
+      }
+      const { kept } = pruneEntries([...entries, ...this.entries], this.getRetentionMs());
+      await this.#commit(kept);
+    });
+  }
+
+  remove(ids) {
+    return this.#enqueue(async () => {
+      await this.load();
+      const set = new Set(ids);
+      const removed = this.entries.filter(entry => set.has(entry.id));
+      if (removed.length) {
+        await this.#commit(this.entries.filter(entry => !set.has(entry.id)));
+      }
+      return removed;
+    });
+  }
+
+  clear() {
+    return this.#enqueue(async () => {
+      await this.load();
+      const previous = [...this.entries];
+      if (previous.length) {
+        await this.#commit([]);
+      }
+      return previous;
+    });
+  }
+
+  prune(now = Date.now()) {
+    return this.#enqueue(async () => {
+      await this.load();
+      const { kept, pruned } = pruneEntries(this.entries, this.getRetentionMs(), now);
+      if (pruned.length) {
+        await this.#commit(kept);
+      }
+      return pruned;
+    });
+  }
+
+  // --- Window registry & Restoring -------------------------------------------
+
+  registerWindow(window, hooks) {
+    if (lazy.PrivateBrowsingUtils.isWindowPrivate(window)) {
+      return;
+    }
+    this.#windows.set(window, hooks);
+  }
+
+  unregisterWindow(window) {
+    this.#windows.delete(window);
+  }
+
+  startupDone() {
+    if (this.#startupDone) {
+      return;
+    }
+    this.#startupDone = true;
+    this.#startupTimer.cancel();
+    this.#startupTimer.initWithCallback(
+      () => {
+        this.prune().catch(console.error);
+        this.runAutoArchiveSweep().catch(console.error);
+      },
+      STARTUP_SWEEP_DELAY_MS,
+      Ci.nsITimer.TYPE_ONE_SHOT
+    );
+  }
+
+  #pickWindow(preferred) {
+    if (preferred && !preferred.closed && this.#windows.has(preferred)) {
+      return preferred;
+    }
+    const top = lazy.BrowserWindowTracker.getTopWindow({ private: false });
+    if (top && !top.closed && this.#windows.has(top)) {
+      return top;
+    }
+    for (const win of this.#windows.keys()) {
+      if (!win.closed) {
+        return win;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Restores one or more archived entries into a browser window.
+   * Respects `zen.tab-archive.remove-on-restore` unless overridden.
+   *
+   * @param {string[]} ids
+   * @param {{
+   *   window?: Window,
+   *   targetWorkspaceId?: string|null,
+   *   select?: boolean,
+   *   keepLibraryOpen?: boolean,
+   *   removeEntry?: boolean,
+   * }} [options]
+   * @returns {Promise<object[]>} Restored entries
+   */
+  restore(ids, options = {}) {
+    return this.#enqueue(async () => {
+      await this.load();
+      const set = new Set(ids);
+      const targets = this.entries.filter(entry => set.has(entry.id));
+      if (!targets.length) {
+        return [];
+      }
+      const win = this.#pickWindow(options.window);
+      const hooks = win ? this.#windows.get(win) : null;
+      if (!hooks?.restoreEntries) {
+        throw new Error("No available browser window to restore tabs");
+      }
+      const select = options.select ?? this.shouldSelectOnRestore();
+      await hooks.restoreEntries(targets, {
+        targetWorkspaceId: options.targetWorkspaceId ?? null,
+        select,
+        keepLibraryOpen: !!options.keepLibraryOpen,
+      });
+
+      const shouldRemove = options.removeEntry ?? this.shouldRemoveOnRestore();
+      if (shouldRemove) {
+        await this.#commit(
+          this.entries.filter(entry => !set.has(entry.id)),
+          { ignoreWriteFailure: true }
+        );
+      }
+      return targets;
+    });
+  }
+
+  // --- Auto-archive scheduler ------------------------------------------------
+
+  #computeSweepIntervalMs() {
+    const threshold = this.getThresholdMs();
+    return Math.max(MIN_SWEEP_INTERVAL_MS, Math.min(DEFAULT_SWEEP_INTERVAL_MS, Math.floor(threshold / 4)));
+  }
+
+  #rescheduleTimer() {
+    this.#sweepTimer.cancel();
+    if (this.#shuttingDown) {
+      return;
+    }
+    const interval = this.#computeSweepIntervalMs();
+    this.#sweepTimer.initWithCallback(
+      () => {
+        this.prune().catch(console.error);
+        this.runAutoArchiveSweep().catch(console.error);
+      },
+      interval,
+      Ci.nsITimer.TYPE_REPEATING_SLACK
+    );
+  }
+
+  /**
+   * Runs one auto-archive pass across all registered normal windows.
+   * Returns the total number of tabs archived.
+   */
+  async runAutoArchiveSweep() {
+    if (this.#shuttingDown || !this.#startupDone || !this.isAutoArchiveEnabled() || this.#sweeping) {
+      return 0;
+    }
+    this.#sweeping = true;
+    try {
+      await this.load();
+      const thresholdMs = this.getThresholdMs();
+      const skipAudible = this.shouldSkipAudible();
+      const showToast = this.shouldShowAutoToast();
+      let archivedCount = 0;
+
+      for (const [win, hooks] of [...this.#windows]) {
+        if (win.closed || !hooks?.scanAndArchive) {
+          continue;
+        }
+        try {
+          const entries = await hooks.scanAndArchive({
+            thresholdMs,
+            skipAudible,
+            showToast,
+          });
+          if (entries?.length) {
+            archivedCount += entries.length;
+          }
+        } catch (e) {
+          console.error("Zen Tab Archive: auto-archive sweep failed in window", e);
+        }
+      }
+      return archivedCount;
+    } finally {
+      this.#sweeping = false;
+    }
+  }
+
+  // --- nsIObserver -----------------------------------------------------------
+
+  observe(_subject, topic, data) {
+    if (topic === "nsPref:changed") {
+      if (data === PREF_BRANCH + "archive-after" || data === PREF_BRANCH + "custom-archive-after" || data === PREF_BRANCH + "enabled") {
+        this.#rescheduleTimer();
+        if (this.#startupDone && this.isAutoArchiveEnabled()) {
+          this.runAutoArchiveSweep().catch(console.error);
+        }
+      } else if (data === PREF_BRANCH + "retention" || data === PREF_BRANCH + "custom-retention") {
+        this.prune().catch(console.error);
+      }
+      return;
+    }
+    if (topic === "wake_notification") {
+      if (this.#startupDone) {
+        this.prune().catch(console.error);
+        this.runAutoArchiveSweep().catch(console.error);
+      }
+      return;
+    }
+    if (topic === "quit-application-granted") {
+      this.#shuttingDown = true;
+      this.#sweepTimer.cancel();
+      this.#startupTimer.cancel();
+      Services.obs.removeObserver(this, "wake_notification");
+      Services.obs.removeObserver(this, "quit-application-granted");
+      Services.prefs.removeObserver(PREF_BRANCH, this);
+      if (this.#dirty) {
+        this.#save(this.entries).catch(console.error);
+      }
+    }
+  }
+}
+
+export const TabArchive = new TabArchiveStore();

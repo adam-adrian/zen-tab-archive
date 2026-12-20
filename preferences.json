@@ -1,0 +1,137 @@
+[
+  {
+    "type": "separator",
+    "label": "Auto-Archive"
+  },
+  {
+    "property": "zen.tab-archive.enabled",
+    "label": "Automatically archive inactive unpinned tabs",
+    "type": "checkbox",
+    "defaultValue": true
+  },
+  {
+    "property": "zen.tab-archive.archive-after",
+    "label": "Archive tabs inactive for",
+    "type": "dropdown",
+    "placeholder": false,
+    "defaultValue": "12h",
+    "conditions": [
+      {
+        "if": {
+          "property": "zen.tab-archive.enabled",
+          "value": true
+        }
+      }
+    ],
+    "options": [
+      { "label": "1 hour", "value": "1h" },
+      { "label": "3 hours", "value": "3h" },
+      { "label": "6 hours", "value": "6h" },
+      { "label": "12 hours (Arc default)", "value": "12h" },
+      { "label": "24 hours", "value": "24h" },
+      { "label": "3 days", "value": "3d" },
+      { "label": "7 days", "value": "7d" },
+      { "label": "14 days", "value": "14d" },
+      { "label": "30 days", "value": "30d" },
+      { "label": "Custom...", "value": "custom" }
+    ]
+  },
+  {
+    "property": "zen.tab-archive.custom-archive-after",
+    "label": "Custom inactivity duration (e.g. 30m, 12h, 2d)",
+    "type": "string",
+    "defaultValue": "12h",
+    "placeholder": "e.g. 30m, 12h, 2d",
+    "conditions": [
+      {
+        "if": {
+          "property": "zen.tab-archive.enabled",
+          "value": true
+        }
+      },
+      {
+        "if": {
+          "property": "zen.tab-archive.archive-after",
+          "value": "custom"
+        }
+      }
+    ],
+    "operator": "AND"
+  },
+  {
+    "property": "zen.tab-archive.skip-audible",
+    "label": "Don't auto-archive tabs playing audio or Picture-in-Picture",
+    "type": "checkbox",
+    "defaultValue": true,
+    "conditions": [
+      {
+        "if": {
+          "property": "zen.tab-archive.enabled",
+          "value": true
+        }
+      }
+    ]
+  },
+  {
+    "property": "zen.tab-archive.show-auto-toast",
+    "label": "Show toast notification with Undo when tabs are auto-archived",
+    "type": "checkbox",
+    "defaultValue": true,
+    "conditions": [
+      {
+        "if": {
+          "property": "zen.tab-archive.enabled",
+          "value": true
+        }
+      }
+    ]
+  },
+  {
+    "type": "separator",
+    "label": "Restore & Retention"
+  },
+  {
+    "property": "zen.tab-archive.remove-on-restore",
+    "label": "Remove entry from Archive when restored",
+    "type": "checkbox",
+    "defaultValue": true
+  },
+  {
+    "property": "zen.tab-archive.select-on-restore",
+    "label": "Switch to tab when restored from Zen Library",
+    "type": "checkbox",
+    "defaultValue": true
+  },
+  {
+    "property": "zen.tab-archive.retention",
+    "label": "Auto-prune archived entries older than",
+    "type": "dropdown",
+    "placeholder": false,
+    "defaultValue": "30d",
+    "options": [
+      { "label": "7 days", "value": "7d" },
+      { "label": "14 days", "value": "14d" },
+      { "label": "30 days", "value": "30d" },
+      { "label": "90 days", "value": "90d" },
+      { "label": "6 months", "value": "180d" },
+      { "label": "1 year", "value": "365d" },
+      { "label": "Never prune", "value": "never" },
+      { "label": "Custom...", "value": "custom" }
+    ]
+  },
+  {
+    "property": "zen.tab-archive.custom-retention",
+    "label": "Custom retention period (e.g. 45d, 6w, never)",
+    "type": "string",
+    "defaultValue": "30d",
+    "placeholder": "e.g. 45d, 6w, never",
+    "conditions": [
+      {
+        "if": {
+          "property": "zen.tab-archive.retention",
+          "value": "custom"
+        }
+      }
+    ]
+  }
+]
