@@ -60,12 +60,31 @@
   & .zen-tab-archive-host,
   & .zen-tab-archive-when,
   & .zen-tab-archive-sep,
+  & .zen-tab-archive-split,
   & .zen-tab-archive-space {
     display: none;
   }
 
   & .zen-tab-archive-age {
     display: inline;
+  }
+}
+
+.zen-tab-archive-split {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-variant-numeric: tabular-nums;
+
+  &::before {
+    content: "";
+    display: inline-block;
+    width: 11px;
+    height: 11px;
+    background: url("chrome://browser/skin/zen-icons/split.svg") center / contain no-repeat;
+    -moz-context-properties: fill;
+    fill: currentColor;
+    opacity: 0.75;
   }
 }
 
@@ -153,6 +172,10 @@ menuitem[data-l10n-id="zen-tab-archive-library-sweep-now"] {
 
 menuitem[data-l10n-id="zen-tab-archive-workspace-show"] {
   --menu-image: url("chrome://browser/skin/zen-icons/library.svg");
+}
+
+menuitem[data-l10n-id="zen-tab-archive-row-menu-restore-split"] {
+  --menu-image: url("chrome://browser/skin/zen-icons/split.svg");
 }
 
 menuitem[data-l10n-id="zen-tab-archive-row-menu-restore"],

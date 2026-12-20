@@ -13,12 +13,17 @@ import {
   MS,
   byArchivedAtDesc,
   computeAutoArchiveRemainingMs,
+  dedupeArchiveEntries,
   formatDurationShort,
+  getSplitGroupPeers,
+  groupRestoredSplitTabs,
   isBlankOrInternalUrl,
   isHttpUrl,
   isSafeIcon,
   isTabEligibleForAutoArchive,
+  isUrlExcludedByDomain,
   matchArchivedEntriesForUrlbar,
+  parseDomainExclusionList,
   parseDuration,
   parseUrlbarArchiveQuery,
   patchUrlbarShared,
@@ -1497,6 +1502,192 @@ test("TabArchive registers native @archived Search Mode and UrlbarProvider, rest
     } finally {
       globalThis.ChromeUtils.importESModule = prevImport;
     }
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("domain exclusions normalize pasted patterns and protect tabs and split views atomically", () => {
+  const domains = parseDomainExclusionList(
+    "localhost:3000, https://mail.google.com/mail/u/0/#inbox, *.figma.com\nLOCALHOST, ;"
+  );
+  assert.deepEqual(domains, ["localhost", "mail.google.com", "figma.com"]);
+
+  assert.equal(isUrlExcludedByDomain("http://localhost:8080/app", domains), true);
+  assert.equal(isUrlExcludedByDomain("https://mail.google.com/mail", domains), true);
+  assert.equal(isUrlExcludedByDomain("https://docs.google.com/document", domains), false);
+  assert.equal(isUrlExcludedByDomain("https://www.figma.com/file/123", domains), true);
+  assert.equal(isUrlExcludedByDomain("https://figma.com/", domains), true);
+  assert.equal(isUrlExcludedByDomain("https://notfigma.com/", domains), false);
+  assert.equal(isUrlExcludedByDomain("about:config", domains), false);
+
+  const now = 1_700_000_000_000;
+  const old = now - 24 * MS.h;
+  const excludedTab = makeTabDesc({
+    id: "ex",
+    url: "https://mail.google.com/mail",
+    lastAccessed: old,
+  });
+  const normalTab = makeTabDesc({
+    id: "ok",
+    url: "https://example.com/article",
+    lastAccessed: old,
+  });
+  const splitExcluded = makeTabDesc({
+    id: "sp-ex",
+    url: "https://www.figma.com/design/abc",
+    splitGroupId: "sg-1",
+    lastAccessed: old,
+  });
+  const splitPeer = makeTabDesc({
+    id: "sp-ok",
+    url: "https://example.com/spec",
+    splitGroupId: "sg-1",
+    lastAccessed: old,
+  });
+
+  const candidates = selectAutoArchiveCandidates(
+    [excludedTab, normalTab, splitExcluded, splitPeer],
+    { now, thresholdMs: 12 * MS.h, excludedDomains: domains }
+  );
+  assert.deepEqual(
+    candidates.map(d => d.id),
+    ["ok"]
+  );
+  assert.equal(
+    computeAutoArchiveRemainingMs(excludedTab, [excludedTab], {
+      now,
+      thresholdMs: 12 * MS.h,
+      excludedDomains: domains,
+    }),
+    null
+  );
+  assert.equal(
+    computeAutoArchiveRemainingMs(splitPeer, [splitExcluded, splitPeer], {
+      now,
+      thresholdMs: 12 * MS.h,
+      excludedDomains: domains,
+    }),
+    null
+  );
+});
+
+test("deduplication, split-view metadata validation/grouping, and TabArchive store integration", async () => {
+  const now = Date.now();
+  // Split-view entry schema validation
+  assert.equal(
+    validEntry(makeEntry("sp-1", { splitGroupId: "sg-a", splitGridType: "vsep", splitIndex: 0 })),
+    true
+  );
+  assert.equal(validEntry(makeEntry("sp-bad-grid", { splitGridType: "diagonal" })), false);
+  assert.equal(validEntry(makeEntry("sp-bad-idx", { splitIndex: -1 })), false);
+  assert.equal(validEntry(makeEntry("sp-bad-id", { splitGroupId: "" })), false);
+
+  // Deduplication keeps same URL across different Spaces and preserves same-URL split view peers
+  const existing = [
+    makeEntry("old-ws1", { workspaceId: "ws-1", url: "https://example.com/a", archivedAt: now - 5000 }),
+    makeEntry("old-ws2", { workspaceId: "ws-2", url: "https://example.com/a", archivedAt: now - 4000 }),
+    makeEntry("other", { workspaceId: "ws-1", url: "https://example.com/b", archivedAt: now - 3000 }),
+  ];
+  const incoming = [
+    makeEntry("new-ws1", { workspaceId: "ws-1", url: "https://example.com/a", archivedAt: now }),
+    makeEntry("split-a", {
+      workspaceId: "ws-1",
+      url: "https://same.example/",
+      splitGroupId: "sg-same",
+      splitGridType: "hsep",
+      splitIndex: 0,
+      archivedAt: now,
+    }),
+    makeEntry("split-b", {
+      workspaceId: "ws-1",
+      url: "https://same.example/",
+      splitGroupId: "sg-same",
+      splitGridType: "hsep",
+      splitIndex: 1,
+      archivedAt: now,
+    }),
+  ];
+  const deduped = dedupeArchiveEntries(incoming, existing);
+  assert.deepEqual(
+    deduped.entries.map(e => e.id),
+    ["new-ws1", "split-a", "split-b", "old-ws2", "other"]
+  );
+  assert.deepEqual(
+    deduped.replaced.map(e => e.id),
+    ["old-ws1"]
+  );
+
+  // Split group peer lookup and restore grouping order
+  const peers = getSplitGroupPeers(deduped.entries, incoming[2]);
+  assert.deepEqual(
+    peers.map(e => e.id),
+    ["split-a", "split-b"]
+  );
+  assert.deepEqual(
+    getSplitGroupPeers([incoming[1]], incoming[1]).map(e => e.id),
+    ["split-a"]
+  );
+  const grouped = groupRestoredSplitTabs([
+    { entry: incoming[2], tab: "tab-b" },
+    { entry: incoming[0], tab: "tab-solo" },
+    { entry: incoming[1], tab: "tab-a" },
+  ]);
+  assert.equal(grouped.length, 1);
+  assert.equal(grouped[0].gridType, "hsep");
+  assert.deepEqual(
+    grouped[0].items.map(i => i.tab),
+    ["tab-a", "tab-b"]
+  );
+
+  // Store integration: deduplicate pref + excludedDomains passed to sweep + restoreSplitViews option
+  const h = await createStoreHarness({
+    "zen.tab-archive.deduplicate": true,
+    "zen.tab-archive.excluded-domains": "localhost, mail.google.com",
+  });
+  try {
+    const { TabArchive } = h;
+    await TabArchive.add([
+      makeEntry("v1", { workspaceId: "ws-1", url: "https://docs.zen-browser.app/", archivedAt: now - 2000 }),
+    ]);
+    await TabArchive.add([
+      makeEntry("v2", { workspaceId: "ws-1", url: "https://docs.zen-browser.app/", archivedAt: now }),
+    ]);
+    assert.deepEqual(
+      TabArchive.entries.map(e => e.id),
+      ["v2"]
+    );
+
+    // When deduplicate is false, both copies remain
+    h.prefs.set("zen.tab-archive.deduplicate", false);
+    await TabArchive.add([
+      makeEntry("v3", { workspaceId: "ws-1", url: "https://docs.zen-browser.app/", archivedAt: now + 1000 }),
+    ]);
+    assert.deepEqual(
+      TabArchive.entries.map(e => e.id),
+      ["v3", "v2"]
+    );
+
+    let receivedDomains = null;
+    let receivedRestoreOpts = null;
+    const win = { closed: false };
+    TabArchive.registerWindow(win, {
+      async scanAndArchive(opts) {
+        receivedDomains = opts.excludedDomains;
+        return [];
+      },
+      async restoreEntries(entries, opts) {
+        receivedRestoreOpts = opts;
+        return entries;
+      },
+    });
+    await TabArchive.runAutoArchiveSweep({ force: true });
+    assert.deepEqual(receivedDomains, ["localhost", "mail.google.com"]);
+
+    await TabArchive.restore(["v3"], { window: win, restoreSplitViews: false });
+    assert.equal(receivedRestoreOpts.restoreSplitViews, false);
+    await TabArchive.restore(["v2"], { window: win });
+    assert.equal(receivedRestoreOpts.restoreSplitViews, true);
   } finally {
     await h.cleanup();
   }

@@ -15,9 +15,11 @@ import {
   MS,
   URLBAR_MAX_SEARCH_MODE_RESULTS,
   byArchivedAtDesc,
+  dedupeArchiveEntries,
   formatDurationShort,
   isSafeIcon,
   matchArchivedEntriesForUrlbar,
+  parseDomainExclusionList,
   parseDuration,
   parseUrlbarArchiveQuery,
   patchUrlbarShared,
@@ -134,8 +136,18 @@ class TabArchiveStore {
     return Services.prefs.getBoolPref(PREF_BRANCH + "remove-on-restore", true);
   }
 
+  shouldDeduplicate() {
+    return Services.prefs.getBoolPref(PREF_BRANCH + "deduplicate", true);
+  }
+
   shouldSkipAudible() {
     return Services.prefs.getBoolPref(PREF_BRANCH + "skip-audible", true);
+  }
+
+  getExcludedDomains() {
+    return parseDomainExclusionList(
+      Services.prefs.getStringPref(PREF_BRANCH + "excluded-domains", "")
+    );
   }
 
   shouldSelectOnRestore() {
@@ -730,7 +742,10 @@ class TabArchiveStore {
         }
         ids.add(entry.id);
       }
-      const { kept } = pruneEntries([...entries, ...this.entries], this.getRetentionMs());
+      const combined = this.shouldDeduplicate()
+        ? dedupeArchiveEntries(entries, this.entries).entries
+        : [...entries, ...this.entries];
+      const { kept } = pruneEntries(combined, this.getRetentionMs());
       await this.#commit(kept);
     });
   }
@@ -861,6 +876,7 @@ class TabArchiveStore {
         select,
         selectedId: options.selectedId ?? null,
         keepLibraryOpen: !!options.keepLibraryOpen,
+        restoreSplitViews: options.restoreSplitViews ?? true,
       });
 
       const restoredEntries = Array.isArray(restored) ? restored : targets;
@@ -945,6 +961,7 @@ class TabArchiveStore {
     const run = (async () => {
       await this.load();
       const skipAudible = this.shouldSkipAudible();
+      const excludedDomains = this.getExcludedDomains();
       const showToast = force ? true : this.shouldShowAutoToast();
       const getThresholdMs = desc => {
         const wsId = desc?.workspaceId ?? null;
@@ -967,6 +984,7 @@ class TabArchiveStore {
             workspaceId,
             getThresholdMs,
             skipAudible,
+            excludedDomains,
             showToast,
           });
           if (entries?.length) {

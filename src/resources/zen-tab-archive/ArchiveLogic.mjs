@@ -269,6 +269,176 @@ export function resolveSpaceThresholdMs(
   return globalThresholdMs;
 }
 
+const SPLIT_GRID_TYPES = new Set(["vsep", "hsep", "grid"]);
+
+/**
+ * Parses a comma/whitespace/newline-separated list of domains that should never
+ * be auto-archived (e.g. "localhost, mail.google.com, *.figma.com").
+ * Tolerates pasted URLs by stripping protocol, path, port, and leading "*.".
+ *
+ * @param {unknown} raw
+ * @returns {string[]} Normalized unique domain patterns
+ */
+export function parseDomainExclusionList(raw) {
+  const tokens = Array.isArray(raw)
+    ? raw.flatMap(item => (typeof item === "string" ? item.split(/[\s,;]+/) : []))
+    : typeof raw === "string"
+      ? raw.split(/[\s,;]+/)
+      : [];
+  const result = [];
+  const seen = new Set();
+  for (const token of tokens) {
+    let cleaned = token.trim().toLowerCase();
+    if (!cleaned) {
+      continue;
+    }
+    cleaned = cleaned.replace(/^[a-z][a-z0-9+.-]*:\/\//, "");
+    cleaned = cleaned.replace(/[/?#].*$/, "");
+    // Strip userinfo if pasted
+    const atIdx = cleaned.lastIndexOf("@");
+    if (atIdx >= 0) {
+      cleaned = cleaned.slice(atIdx + 1);
+    }
+    // Strip trailing port (keep IPv6 bracketed hosts intact)
+    if (cleaned.startsWith("[")) {
+      const closeBracket = cleaned.indexOf("]");
+      if (closeBracket > 1) {
+        cleaned = cleaned.slice(1, closeBracket);
+      }
+    } else {
+      cleaned = cleaned.replace(/:\d+$/, "");
+    }
+    cleaned = cleaned.replace(/^\*\./, "").replace(/^\.+|\.+$/g, "");
+    if (!cleaned || /\s/.test(cleaned) || seen.has(cleaned)) {
+      continue;
+    }
+    seen.add(cleaned);
+    result.push(cleaned);
+  }
+  return result;
+}
+
+/**
+ * Checks whether `url`'s hostname matches any normalized domain in `patterns`
+ * (matching both exact domain and any subdomain, e.g. `figma.com` matches `www.figma.com`).
+ *
+ * @param {unknown} url
+ * @param {string[]} patterns
+ * @returns {boolean}
+ */
+export function isUrlExcludedByDomain(url, patterns) {
+  if (!Array.isArray(patterns) || !patterns.length || typeof url !== "string" || !url) {
+    return false;
+  }
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) {
+    return false;
+  }
+  return patterns.some(domain => host === domain || host.endsWith(`.${domain}`));
+}
+
+/**
+ * Deduplicates archive entries by `(workspaceId, url)` when adding new entries,
+ * replacing older existing copies with the fresh incoming entry while preserving
+ * same-URL peers that belong to the same incoming split view.
+ *
+ * @param {object[]} incoming
+ * @param {object[]} existing
+ * @returns {{ entries: object[], replaced: object[] }}
+ */
+export function dedupeArchiveEntries(incoming, existing) {
+  const keyOf = entry => `${entry.workspaceId || ""}::${entry.url}`;
+  const keptIncoming = [];
+  const incomingKeys = new Map(); // key -> Set<splitGroupId | null>
+
+  for (const entry of incoming) {
+    const key = keyOf(entry);
+    const sg = entry.splitGroupId || null;
+    if (!incomingKeys.has(key)) {
+      incomingKeys.set(key, new Set([sg]));
+      keptIncoming.push(entry);
+    } else if (sg && incomingKeys.get(key).has(sg)) {
+      // Allow two tabs with identical URLs inside the same split view batch.
+      keptIncoming.push(entry);
+    }
+  }
+
+  const keptExisting = [];
+  const replaced = [];
+  for (const entry of existing) {
+    if (incomingKeys.has(keyOf(entry))) {
+      replaced.push(entry);
+    } else {
+      keptExisting.push(entry);
+    }
+  }
+
+  return { entries: [...keptIncoming, ...keptExisting], replaced };
+}
+
+/**
+ * Returns all archived entries belonging to the same archived split view as
+ * `entry` (sorted by `splitIndex`), or `[entry]` if no peer remains.
+ *
+ * @param {object[]} entries
+ * @param {object} entry
+ * @returns {object[]}
+ */
+export function getSplitGroupPeers(entries, entry) {
+  if (!entry) {
+    return [];
+  }
+  if (!entry.splitGroupId || !Array.isArray(entries)) {
+    return [entry];
+  }
+  const peers = entries
+    .filter(item => item?.splitGroupId === entry.splitGroupId)
+    .sort((a, b) => (a.splitIndex ?? 0) - (b.splitIndex ?? 0) || byArchivedAtDesc(a, b));
+  return peers.length >= 2 ? peers : [entry];
+}
+
+/**
+ * Groups restored `{ entry, tab }` pairs that share an archived `splitGroupId`
+ * (only groups with >= 2 restored tabs) in original split order.
+ *
+ * @param {Array<{ entry: object, tab: any }>} restoredItems
+ * @returns {Array<{ splitGroupId: string, gridType: string, items: Array<{ entry: object, tab: any }> }>}
+ */
+export function groupRestoredSplitTabs(restoredItems) {
+  const groups = new Map();
+  for (const item of restoredItems) {
+    const sg = item?.entry?.splitGroupId;
+    if (!sg) {
+      continue;
+    }
+    if (!groups.has(sg)) {
+      groups.set(sg, []);
+    }
+    groups.get(sg).push(item);
+  }
+  const result = [];
+  for (const [splitGroupId, items] of groups) {
+    if (items.length < 2) {
+      continue;
+    }
+    items.sort((a, b) => (a.entry.splitIndex ?? 0) - (b.entry.splitIndex ?? 0));
+    const gridType = SPLIT_GRID_TYPES.has(items[0].entry.splitGridType)
+      ? items[0].entry.splitGridType
+      : "grid";
+    result.push({ splitGroupId, gridType, items });
+  }
+  return result;
+}
+
 /**
  * Checks whether an archived entry object has a valid schema.
  *
@@ -289,6 +459,15 @@ export function validEntry(entry) {
       entry.lastAccessed === null ||
       Number.isFinite(entry.lastAccessed)) &&
     (entry.reason === undefined || entry.reason === "auto" || entry.reason === "manual") &&
+    (entry.splitGroupId === undefined ||
+      entry.splitGroupId === null ||
+      (typeof entry.splitGroupId === "string" && entry.splitGroupId.length > 0)) &&
+    (entry.splitGridType === undefined ||
+      entry.splitGridType === null ||
+      SPLIT_GRID_TYPES.has(entry.splitGridType)) &&
+    (entry.splitIndex === undefined ||
+      entry.splitIndex === null ||
+      (Number.isInteger(entry.splitIndex) && entry.splitIndex >= 0)) &&
     !!entry.state &&
     typeof entry.state === "object" &&
     !Array.isArray(entry.state)
@@ -337,10 +516,13 @@ export function isBlankOrInternalUrl(url) {
  * Checks whether a single tab descriptor passes all non-time auto-archive exclusions.
  *
  * @param {object} desc
- * @param {{ skipAudible?: boolean }} [options]
+ * @param {{ skipAudible?: boolean, excludedDomains?: string[] }} [options]
  * @returns {boolean}
  */
-export function isTabAutoArchiveEligibleBase(desc, { skipAudible = true } = {}) {
+export function isTabAutoArchiveEligibleBase(
+  desc,
+  { skipAudible = true, excludedDomains = [] } = {}
+) {
   if (!desc || desc.isPrivate) {
     return false;
   }
@@ -364,6 +546,9 @@ export function isTabAutoArchiveEligibleBase(desc, { skipAudible = true } = {}) 
     return false;
   }
   if (isBlankOrInternalUrl(desc.url)) {
+    return false;
+  }
+  if (excludedDomains?.length && isUrlExcludedByDomain(desc.url, excludedDomains)) {
     return false;
   }
   return Number.isFinite(desc.lastAccessed) && desc.lastAccessed > 0;

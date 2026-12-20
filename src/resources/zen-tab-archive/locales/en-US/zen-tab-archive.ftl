@@ -20,6 +20,7 @@ zen-tab-archive-library-clear-all =
     .label = Clear all archived tabs
 zen-tab-archive-library-clear-matching =
     .label = Clear matching tabs
+zen-tab-archive-library-split-badge = Split ({ $count })
 
 zen-tab-archive-context-menu =
     .label = { $tabCount ->
@@ -63,6 +64,8 @@ zen-tab-archive-row-restore =
 zen-tab-archive-row-remove =
     .tooltiptext = Delete from archive
 
+zen-tab-archive-row-menu-restore-split =
+    .label = Restore Split View ({ $tabCount } tabs)
 zen-tab-archive-row-menu-restore =
     .label = Restore Tab
 zen-tab-archive-row-menu-restore-background =

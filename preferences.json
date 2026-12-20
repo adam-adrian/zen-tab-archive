@@ -73,6 +73,21 @@
     ]
   },
   {
+    "property": "zen.tab-archive.excluded-domains",
+    "label": "Never auto-archive domains (comma-separated)",
+    "type": "string",
+    "defaultValue": "",
+    "placeholder": "localhost, mail.google.com, figma.com",
+    "conditions": [
+      {
+        "if": {
+          "property": "zen.tab-archive.enabled",
+          "value": true
+        }
+      }
+    ]
+  },
+  {
     "property": "zen.tab-archive.show-auto-toast",
     "label": "Show toast notification with Undo when tabs are auto-archived",
     "type": "checkbox",
@@ -93,6 +108,12 @@
   {
     "property": "zen.tab-archive.remove-on-restore",
     "label": "Remove entry from Archive when restored",
+    "type": "checkbox",
+    "defaultValue": true
+  },
+  {
+    "property": "zen.tab-archive.deduplicate",
+    "label": "Replace older archived entry when archiving the same URL in a Space",
     "type": "checkbox",
     "defaultValue": true
   },

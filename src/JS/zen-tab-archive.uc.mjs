@@ -27,8 +27,11 @@ const {
   WORKSPACE_DURATION_PRESETS,
   computeAutoArchiveRemainingMs,
   formatDurationShort,
+  getSplitGroupPeers,
+  groupRestoredSplitTabs,
   isBlankOrInternalUrl,
   isSafeIcon,
+  isUrlExcludedByDomain,
   parseDuration,
   patchUrlbarShared,
   safeIconUrl,
@@ -525,7 +528,62 @@ function entryFromTab(tab, { reason = "manual", now = Date.now() } = {}) {
 
 // --- Archiving & Restoring ---------------------------------------------------
 
-async function archiveTabs(tabs, { reason = "manual", showToast = true, skipAudible = true } = {}) {
+function getLiveSplitMeta(tab) {
+  const groups = window.gZenViewSplitter?._data;
+  if (Array.isArray(groups)) {
+    const group = groups.find(g => Array.isArray(g?.tabs) && g.tabs.includes(tab));
+    if (group) {
+      return {
+        gridType:
+          group.gridType === "vsep" || group.gridType === "hsep" || group.gridType === "grid"
+            ? group.gridType
+            : "grid",
+        index: group.tabs.indexOf(tab),
+      };
+    }
+  }
+  return { gridType: "grid", index: -1 };
+}
+
+function attachSplitGroupMetadata(tabs, entries) {
+  const byLiveGroup = new Map();
+  for (let i = 0; i < tabs.length; i++) {
+    if (entries[i].copy) {
+      continue;
+    }
+    const liveGroupId = getSplitGroupId(tabs[i]);
+    if (!liveGroupId) {
+      continue;
+    }
+    if (!byLiveGroup.has(liveGroupId)) {
+      byLiveGroup.set(liveGroupId, []);
+    }
+    byLiveGroup.get(liveGroupId).push({ tab: tabs[i], entry: entries[i], order: i });
+  }
+  for (const members of byLiveGroup.values()) {
+    if (members.length < 2) {
+      continue;
+    }
+    const splitGroupId = Services.uuid.generateUUID().toString().slice(1, -1);
+    const enriched = members.map(item => ({ ...item, meta: getLiveSplitMeta(item.tab) }));
+    enriched.sort((a, b) => {
+      const ai = a.meta.index >= 0 ? a.meta.index : a.order;
+      const bi = b.meta.index >= 0 ? b.meta.index : b.order;
+      return ai - bi;
+    });
+    const gridType = enriched[0].meta.gridType || "grid";
+    enriched.forEach((item, idx) => {
+      item.entry.splitGroupId = splitGroupId;
+      item.entry.splitGridType = gridType;
+      item.entry.splitIndex = idx;
+    });
+  }
+}
+
+async function archiveTabs(
+  tabs,
+  { reason = "manual", showToast = true, skipAudible = true, excludedDomains = [] } = {}
+) {
   const check = reason === "auto" ? tab => isAutoArchivableTabState(tab, skipAudible) : canManualArchive;
   tabs = [...new Set(tabs)].filter(tab => check(tab) && !archivingTabs.has(tab));
   if (!tabs.length) {
@@ -535,7 +593,7 @@ async function archiveTabs(tabs, { reason = "manual", showToast = true, skipAudi
     archivingTabs.add(tab);
   }
   try {
-    return await archiveReservedTabs(tabs, { reason, showToast, skipAudible });
+    return await archiveReservedTabs(tabs, { reason, showToast, skipAudible, excludedDomains });
   } finally {
     for (const tab of tabs) {
       archivingTabs.delete(tab);
@@ -543,14 +601,25 @@ async function archiveTabs(tabs, { reason = "manual", showToast = true, skipAudi
   }
 }
 
-function filterValidAutoSplitGroups(tabs, skipAudible, { rejectBlank = false, now = Date.now() } = {}) {
+function filterValidAutoSplitGroups(
+  tabs,
+  skipAudible,
+  { rejectBlank = false, excludedDomains = [], now = Date.now() } = {}
+) {
   const disqualifiedGroups = new Set();
   const kept = [];
   for (const tab of tabs) {
     const groupId = getSplitGroupId(tab);
-    const eligible =
-      isAutoArchivableTabState(tab, skipAudible) &&
-      (!rejectBlank || !isBlankOrInternalUrl(describeTab(tab, now, { skipAudible }).url));
+    let eligible = isAutoArchivableTabState(tab, skipAudible);
+    if (eligible && (rejectBlank || excludedDomains?.length)) {
+      const url = describeTab(tab, now, { skipAudible }).url;
+      if (rejectBlank && isBlankOrInternalUrl(url)) {
+        eligible = false;
+      }
+      if (eligible && excludedDomains?.length && isUrlExcludedByDomain(url, excludedDomains)) {
+        eligible = false;
+      }
+    }
     if (!eligible) {
       if (groupId) {
         disqualifiedGroups.add(groupId);
@@ -564,7 +633,7 @@ function filterValidAutoSplitGroups(tabs, skipAudible, { rejectBlank = false, no
     .map(({ tab }) => tab);
 }
 
-async function archiveReservedTabs(tabs, { reason, showToast, skipAudible }) {
+async function archiveReservedTabs(tabs, { reason, showToast, skipAudible, excludedDomains = [] }) {
   const closing = tabs.filter(tab => !tab.hasAttribute("zen-essential"));
   // On manual archive, respect unsaved-form prompts just like closing a tab.
   if (reason === "manual" && closing.length && (await gBrowser.runBeforeUnloadForTabs(closing))) {
@@ -583,7 +652,7 @@ async function archiveReservedTabs(tabs, { reason, showToast, skipAudible }) {
     }
     tabs =
       reason === "auto"
-        ? filterValidAutoSplitGroups(tabs, skipAudible)
+        ? filterValidAutoSplitGroups(tabs, skipAudible, { rejectBlank: true, excludedDomains, now })
         : tabs.filter(canManualArchive);
     if (!tabs.length) {
       return [];
@@ -625,6 +694,7 @@ async function archiveReservedTabs(tabs, { reason, showToast, skipAudible }) {
     if (!entries.length) {
       return [];
     }
+    attachSplitGroupMetadata(tabs, entries);
     await TabArchive.add(entries);
   } catch (e) {
     console.error("Zen Tab Archive: could not save, tabs stay open", e);
@@ -637,7 +707,9 @@ async function archiveReservedTabs(tabs, { reason, showToast, skipAudible }) {
   // Re-verify after async disk write so an auto-archive sweep never closes a tab
   // (or half a split group) the user just focused, pinned, or started playing audio in.
   const allowedAutoTabs =
-    reason === "auto" ? new Set(filterValidAutoSplitGroups(tabs, skipAudible)) : null;
+    reason === "auto"
+      ? new Set(filterValidAutoSplitGroups(tabs, skipAudible, { excludedDomains, now }))
+      : null;
   const canCloseNow =
     reason === "auto" ? tab => allowedAutoTabs.has(tab) : canManualArchive;
   const finalTabs = [];
@@ -706,7 +778,13 @@ async function archiveReservedTabs(tabs, { reason, showToast, skipAudible }) {
   return finalEntries;
 }
 
-async function scanAndArchive({ thresholdMs, getThresholdMs, skipAudible, showToast }) {
+async function scanAndArchive({
+  thresholdMs,
+  getThresholdMs,
+  skipAudible,
+  excludedDomains = [],
+  showToast,
+}) {
   const now = Date.now();
   const descriptors = allWindowTabs().map(tab =>
     describeTab(tab, now, { thresholdMs, getThresholdMs, skipAudible })
@@ -716,19 +794,21 @@ async function scanAndArchive({ thresholdMs, getThresholdMs, skipAudible, showTo
     thresholdMs,
     getThresholdMs,
     skipAudible,
+    excludedDomains,
   });
   if (!candidates.length) {
     return [];
   }
   return archiveTabs(
     candidates.map(desc => desc.tab),
-    { reason: "auto", showToast, skipAudible }
+    { reason: "auto", showToast, skipAudible, excludedDomains }
   );
 }
 
 function getTabAutoArchiveRemainingMs(tab) {
   const now = Date.now();
   const skipAudible = TabArchive.shouldSkipAudible();
+  const excludedDomains = TabArchive.getExcludedDomains();
   const getThresholdMs = desc => TabArchive.getEffectiveThresholdMs(desc.workspaceId);
   const targetDesc = describeTab(tab, now, { skipAudible });
   let peers = [targetDesc];
@@ -741,6 +821,7 @@ function getTabAutoArchiveRemainingMs(tab) {
     now,
     getThresholdMs,
     skipAudible,
+    excludedDomains,
   });
 }
 
@@ -870,7 +951,13 @@ async function selectTab(tab) {
 
 async function restoreEntries(
   entries,
-  { targetWorkspaceId = null, select = true, selectedId = null, keepLibraryOpen = false } = {}
+  {
+    targetWorkspaceId = null,
+    select = true,
+    selectedId = null,
+    keepLibraryOpen = false,
+    restoreSplitViews = true,
+  } = {}
 ) {
   const library = document.querySelector("zen-library");
   const restored = [];
@@ -894,14 +981,59 @@ async function restoreEntries(
   if (!restored.length) {
     throw new Error("Could not restore any archived tabs");
   }
+
+  const target =
+    (selectedId && restored.find(item => item.entry.id === selectedId)?.tab) || restored[0].tab;
+
   if (select && !keepLibraryOpen) {
     const Library = customElements.get("zen-library");
     if (Library?.isLibraryOpen) {
       Library.close?.();
     }
-    const target =
-      (selectedId && restored.find(item => item.entry.id === selectedId)?.tab) || restored[0].tab;
-    await selectTab(target);
+    // Switch to the target tab's Space before splitting so restored peers in
+    // that Space are unhidden (ZenViewSplitter.splitTabs ignores hidden tabs).
+    try {
+      await window.gZenWorkspaces?.switchTabIfNeeded?.(target);
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  let activatedBySplit = false;
+  if (restoreSplitViews && typeof window.gZenViewSplitter?.splitTabs === "function") {
+    for (const { gridType, items } of groupRestoredSplitTabs(restored)) {
+      const groupTabs = items.map(item => item.tab).filter(tab => tab?.isConnected && !tab.hidden);
+      if (groupTabs.length < 2) {
+        continue;
+      }
+      const ws = groupTabs[0].getAttribute("zen-workspace-id") || "";
+      if (groupTabs.some(tab => (tab.getAttribute("zen-workspace-id") || "") !== ws)) {
+        continue;
+      }
+      const activeIdx = groupTabs.indexOf(target);
+      const shouldActivate = select && !keepLibraryOpen && activeIdx >= 0;
+      try {
+        const splitData = window.gZenViewSplitter.splitTabs(
+          groupTabs,
+          gridType,
+          shouldActivate ? activeIdx : -1,
+          { activate: shouldActivate }
+        );
+        if (shouldActivate && splitData) {
+          activatedBySplit = true;
+        }
+      } catch (e) {
+        console.warn("Zen Tab Archive: could not re-create split view", e);
+      }
+    }
+  }
+
+  if (select && !keepLibraryOpen) {
+    if (activatedBySplit) {
+      window.focus();
+    } else {
+      await selectTab(target);
+    }
   }
   return restored.map(item => item.entry);
 }
@@ -1553,18 +1685,29 @@ async function setupLibrarySection() {
 
     #restore(
       entry,
-      { background = false, currentSpace = false, targetWorkspaceId = null, removeEntry = undefined } = {}
+      {
+        background = false,
+        currentSpace = false,
+        targetWorkspaceId = null,
+        removeEntry = undefined,
+        splitView = false,
+      } = {}
     ) {
       const resolvedWorkspace =
         targetWorkspaceId ||
         (currentSpace ? window.gZenWorkspaces?.activeWorkspace || null : null);
       const select = background ? false : TabArchive.shouldSelectOnRestore();
-      TabArchive.restore([entry.id], {
+      const ids = splitView
+        ? getSplitGroupPeers(TabArchive.entries, entry).map(peer => peer.id)
+        : [entry.id];
+      TabArchive.restore(ids, {
         window,
         targetWorkspaceId: resolvedWorkspace,
         select,
+        selectedId: entry.id,
         keepLibraryOpen: background || !select,
         removeEntry,
+        restoreSplitViews: splitView,
       }).catch(e => {
         console.error("Zen Tab Archive: restore failed", e);
         toast("zen-tab-archive-toast-restore-failed", { timeout: 4000 });
@@ -1600,6 +1743,11 @@ async function setupLibrarySection() {
     #buildMenu() {
       const spacePopup = el("menupopup", { class: "zen-tab-archive-space-menu" });
       const menu = el("menupopup", { class: "zen-tab-archive-row-menu" }, [
+        el("menuitem", {
+          "data-action": "restore-split",
+          "data-l10n-id": "zen-tab-archive-row-menu-restore-split",
+          "data-l10n-args": JSON.stringify({ tabCount: 2 }),
+        }),
         el("menuitem", {
           "data-action": "restore",
           "data-l10n-id": "zen-tab-archive-row-menu-restore",
@@ -1647,6 +1795,9 @@ async function setupLibrarySection() {
           return;
         }
         switch (event.target.dataset.action) {
+          case "restore-split":
+            this.#restore(entry, { splitView: true });
+            break;
           case "restore":
             this.#restore(entry);
             break;
@@ -1687,6 +1838,17 @@ async function setupLibrarySection() {
       this.#menuEntry = entry;
       this.#menuRow = row;
       row.setAttribute("menu-open", "true");
+
+      const splitPeers = getSplitGroupPeers(TabArchive.entries, entry);
+      const splitItem = this.#menu.querySelector('[data-action="restore-split"]');
+      if (splitItem) {
+        splitItem.hidden = splitPeers.length < 2;
+        if (!splitItem.hidden) {
+          document.l10n.setAttributes(splitItem, "zen-tab-archive-row-menu-restore-split", {
+            tabCount: splitPeers.length,
+          });
+        }
+      }
 
       const activeSpace = window.gZenWorkspaces?.activeWorkspace || "";
       const currentSpaceItem = this.#menu.querySelector('[data-action="current-space"]');
@@ -1754,7 +1916,7 @@ async function setupLibrarySection() {
       `;
     }
 
-    #renderEntry(entry, space) {
+    #renderEntry(entry, space, splitCount = 0) {
       const spaceIcon = space?.icon && !space.icon.includes("/") ? `${space.icon} ` : "";
       const sep = html`<span class="zen-tab-archive-sep">·</span>`;
       return html`
@@ -1812,6 +1974,15 @@ async function setupLibrarySection() {
               <span class="zen-tab-archive-when">${fmt.time.format(entry.archivedAt)}</span>${sep}
               <span class="zen-tab-archive-host">${hostOf(entry.url)}</span>
               <span class="zen-tab-archive-age">${relativeAgeText(entry.archivedAt)}</span>
+              ${
+                splitCount >= 2
+                  ? html`${sep}<span
+                      class="zen-tab-archive-split"
+                      data-l10n-id="zen-tab-archive-library-split-badge"
+                      data-l10n-args=${JSON.stringify({ count: splitCount })}
+                    ></span>`
+                  : ""
+              }
               ${space ? html`${sep}<span class="zen-tab-archive-space">${spaceIcon}${space.name}</span>` : ""}
             </span>
           </div>
@@ -1843,6 +2014,12 @@ async function setupLibrarySection() {
       if (!entries.length) {
         return this.#renderEmpty();
       }
+      const splitCounts = new Map();
+      for (const entry of TabArchive.entries) {
+        if (entry.splitGroupId) {
+          splitCounts.set(entry.splitGroupId, (splitCounts.get(entry.splitGroupId) || 0) + 1);
+        }
+      }
       const groups = new Map();
       for (const entry of entries) {
         const key = groupKeyOf(entry.archivedAt);
@@ -1863,7 +2040,12 @@ async function setupLibrarySection() {
             ${repeat(
               group.entries,
               entry => entry.id,
-              entry => this.#renderEntry(entry, byId.size > 1 && byId.get(entry.workspaceId))
+              entry =>
+                this.#renderEntry(
+                  entry,
+                  byId.size > 1 && byId.get(entry.workspaceId),
+                  entry.splitGroupId ? splitCounts.get(entry.splitGroupId) || 0 : 0
+                )
             )}
           </div>
         `
