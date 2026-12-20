@@ -184,3 +184,18 @@ menuitem[data-l10n-id="zen-tab-archive-library-clear-all"],
 menuitem[data-l10n-id="zen-tab-archive-library-clear-matching"] {
   --menu-image: url("chrome://browser/skin/zen-icons/edit-delete.svg");
 }
+
+/* Fix double indentation inside workspace submenu when CMI is active:
+ * CMI pads #zenWorkspaceMoreActions submenus via --container-padding (30px),
+ * then also adds calc(--Non-checkmark-subitems-padding + 4px) on unchecked
+ * radio .menu-text, while Gecko's [needsgutter] keeps empty .menu-icon boxes
+ * visible on non-radio action items. */
+@media (-moz-pref("cmi-Switch-Icon-Package", 1)) or (-moz-pref("cmi-Switch-Icon-Package", 2)) {
+  #zen-tab-archive-workspace-popup {
+    --Non-checkmark-subitems-padding: -4px;
+  }
+
+  #zen-tab-archive-workspace-popup > menuitem.sine-cmi-icon > .menu-icon {
+    display: none !important;
+  }
+}
