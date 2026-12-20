@@ -10,13 +10,18 @@ import {
   MIN_ARCHIVE_AFTER_MS,
   MS,
   byArchivedAtDesc,
+  computeAutoArchiveRemainingMs,
+  formatDurationShort,
   isBlankOrInternalUrl,
   isTabEligibleForAutoArchive,
   parseDuration,
   pruneEntries,
   resolveDurationMs,
+  resolveSpaceThresholdMs,
   selectAutoArchiveCandidates,
   validEntry,
+  validWorkspaceSetting,
+  validWorkspaceSettings,
 } from "../src/resources/zen-tab-archive/ArchiveLogic.mjs";
 
 // --- Pure logic tests --------------------------------------------------------
@@ -639,6 +644,161 @@ test("TabArchive custom dropdown guard prevents premature prune/sweep, force swe
     assert.equal(obsObservers.length, 0);
     assert.equal(prefObservers.length, 0);
     assert.ok(timers[0].cancelled > 0);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("formatDurationShort, workspace policy resolution, and countdown calculation", () => {
+  assert.equal(formatDurationShort(0), null);
+  assert.equal(formatDurationShort(-5), null);
+  assert.equal(formatDurationShort(15_000), "< 1m");
+  assert.equal(formatDurationShort(42 * MS.m), "42m");
+  assert.equal(formatDurationShort(4 * MS.h), "4h");
+  assert.equal(formatDurationShort(4 * MS.h + 20 * MS.m), "4h 20m");
+  assert.equal(formatDurationShort(2 * MS.d), "2d");
+  assert.equal(formatDurationShort(2 * MS.d + 5 * MS.h), "2d 5h");
+
+  assert.equal(validWorkspaceSetting({ mode: "default" }), true);
+  assert.equal(validWorkspaceSetting({ mode: "disabled" }), true);
+  assert.equal(validWorkspaceSetting({ mode: "custom", archiveAfter: "2h" }), true);
+  assert.equal(validWorkspaceSetting({ mode: "custom", archiveAfter: "bogus" }), false);
+  assert.equal(validWorkspaceSettings({ ws1: { mode: "disabled" } }), true);
+  assert.equal(validWorkspaceSettings({ "": { mode: "disabled" } }), false);
+
+  const wsSettings = {
+    wsDisabled: { mode: "disabled" },
+    wsFast: { mode: "custom", archiveAfter: "2h" },
+  };
+  assert.equal(
+    resolveSpaceThresholdMs("wsOther", wsSettings, { globalEnabled: true, globalThresholdMs: 12 * MS.h }),
+    12 * MS.h
+  );
+  assert.equal(
+    resolveSpaceThresholdMs("wsDisabled", wsSettings, { globalEnabled: true, globalThresholdMs: 12 * MS.h }),
+    null
+  );
+  assert.equal(
+    resolveSpaceThresholdMs("wsDisabled", wsSettings, {
+      globalEnabled: false,
+      globalThresholdMs: 12 * MS.h,
+      ignoreGlobalEnabled: true,
+      ignoreSpaceDisabled: true,
+    }),
+    12 * MS.h
+  );
+  assert.equal(
+    resolveSpaceThresholdMs("wsFast", wsSettings, { globalEnabled: true, globalThresholdMs: 12 * MS.h }),
+    2 * MS.h
+  );
+  assert.equal(
+    resolveSpaceThresholdMs("wsFast", wsSettings, { globalEnabled: false, globalThresholdMs: 12 * MS.h }),
+    null
+  );
+
+  // Countdown with per-workspace thresholds & split-view peers
+  const now = 1_700_000_000_000;
+  const getThresholdMs = d =>
+    resolveSpaceThresholdMs(d.workspaceId, wsSettings, {
+      globalEnabled: true,
+      globalThresholdMs: 12 * MS.h,
+    });
+
+  const soloFast = makeTabDesc({ id: "solo", workspaceId: "wsFast", lastAccessed: now - 30 * MS.m });
+  assert.equal(
+    computeAutoArchiveRemainingMs(soloFast, [soloFast], { now, getThresholdMs }),
+    90 * MS.m
+  );
+
+  const dueTab = makeTabDesc({ id: "due", workspaceId: "wsFast", lastAccessed: now - 3 * MS.h });
+  assert.equal(computeAutoArchiveRemainingMs(dueTab, [dueTab], { now, getThresholdMs }), 0);
+
+  const disabledTab = makeTabDesc({ id: "dis", workspaceId: "wsDisabled", lastAccessed: now - 5 * MS.d });
+  assert.equal(computeAutoArchiveRemainingMs(disabledTab, [disabledTab], { now, getThresholdMs }), null);
+
+  // Split view: countdown uses the LATER of the two peers' archive times
+  const splitA = makeTabDesc({
+    id: "sa",
+    workspaceId: "wsFast",
+    splitGroupId: "sg1",
+    lastAccessed: now - 90 * MS.m, // due in 30m
+  });
+  const splitB = makeTabDesc({
+    id: "sb",
+    workspaceId: "wsFast",
+    splitGroupId: "sg1",
+    lastAccessed: now - 10 * MS.m, // due in 110m
+  });
+  assert.equal(
+    computeAutoArchiveRemainingMs(splitA, [splitA, splitB], { now, getThresholdMs }),
+    110 * MS.m
+  );
+
+  // Split view with one pinned peer -> null (excluded)
+  const splitPinned = makeTabDesc({ ...splitB, pinned: true });
+  assert.equal(
+    computeAutoArchiveRemainingMs(splitA, [splitA, splitPinned], { now, getThresholdMs }),
+    null
+  );
+});
+
+test("TabArchive persists workspaceSettings, adjusts timer interval, and scopes per-workspace sweeps", async () => {
+  const h = await createStoreHarness({
+    "zen.tab-archive.archive-after": "12h",
+  });
+  try {
+    const { TabArchive, archivePath, timers } = h;
+    await TabArchive.load();
+
+    // Setting a 2m custom policy on ws-fast shrinks the sweep timer to 30s
+    await TabArchive.setWorkspaceSetting("ws-fast", { mode: "custom", archiveAfter: "2m" });
+    await TabArchive.setWorkspaceSetting("ws-off", { mode: "disabled" });
+    assert.equal(timers[0].delay, 30_000);
+    assert.equal(TabArchive.getEffectiveThresholdMs("ws-fast"), 2 * MS.m);
+    assert.equal(TabArchive.getEffectiveThresholdMs("ws-off"), null);
+    assert.equal(TabArchive.getEffectiveThresholdMs("ws-default"), 12 * MS.h);
+
+    const disk = JSON.parse(await fs.readFile(archivePath, "utf8"));
+    assert.deepEqual(disk.workspaceSettings, {
+      "ws-fast": { mode: "custom", archiveAfter: "2m" },
+      "ws-off": { mode: "disabled" },
+    });
+
+    // Scoped sweep checks getThresholdMs behavior per workspace
+    let seenThresholds = {};
+    const fakeWin = { closed: false };
+    TabArchive.registerWindow(fakeWin, {
+      async scanAndArchive({ getThresholdMs }) {
+        seenThresholds = {
+          fast: getThresholdMs({ workspaceId: "ws-fast" }),
+          off: getThresholdMs({ workspaceId: "ws-off" }),
+          def: getThresholdMs({ workspaceId: "ws-default" }),
+        };
+        return [];
+      },
+    });
+    TabArchive.startupDone();
+
+    // Normal sweep respects disabled space
+    await TabArchive.runAutoArchiveSweep();
+    assert.deepEqual(seenThresholds, {
+      fast: 2 * MS.m,
+      off: null,
+      def: 12 * MS.h,
+    });
+
+    // Forced sweep scoped to ws-off uses global threshold for ws-off and skips other spaces
+    await TabArchive.runAutoArchiveSweep({ force: true, workspaceId: "ws-off" });
+    assert.deepEqual(seenThresholds, {
+      fast: null,
+      off: 12 * MS.h,
+      def: null,
+    });
+
+    // Resetting ws-fast back to default deletes its key and restores 5m timer
+    await TabArchive.setWorkspaceSetting("ws-fast", { mode: "default" });
+    assert.deepEqual(TabArchive.getWorkspaceSetting("ws-fast"), { mode: "default" });
+    assert.equal(timers[0].delay, 5 * MS.m);
   } finally {
     await h.cleanup();
   }

@@ -11,9 +11,13 @@ import {
   MIN_ARCHIVE_AFTER_MS,
   MS,
   byArchivedAtDesc,
+  parseDuration,
   pruneEntries,
   resolveDurationMs,
+  resolveSpaceThresholdMs,
   validEntry,
+  validWorkspaceSetting,
+  validWorkspaceSettings,
 } from "./ArchiveLogic.mjs";
 
 const lazy = {};
@@ -39,6 +43,8 @@ const STARTUP_SWEEP_DELAY_MS = 5 * 1000;
 class TabArchiveStore {
   /** @type {object[]} Sorted newest archivedAt first */
   entries = [];
+  /** @type {Record<string, { mode: "disabled"|"custom", archiveAfter?: string }>} */
+  workspaceSettings = {};
   #path = PathUtils.join(PathUtils.profileDir, FILE_NAME);
   #loaded = null;
   #dirty = false;
@@ -152,11 +158,16 @@ class TabArchiveStore {
         if (
           data?.version > FILE_VERSION ||
           !Array.isArray(data?.entries) ||
-          !data.entries.every(validEntry)
+          !data.entries.every(validEntry) ||
+          !validWorkspaceSettings(data.workspaceSettings)
         ) {
           throw new Error(`Invalid or unsupported ${FILE_NAME}`);
         }
         this.entries = [...data.entries].sort(byArchivedAtDesc);
+        this.workspaceSettings = data.workspaceSettings
+          ? structuredClone(data.workspaceSettings)
+          : {};
+        this.#rescheduleTimer();
       } catch (e) {
         if (e.name !== "NotFoundError") {
           this.#loaded = null;
@@ -167,16 +178,20 @@ class TabArchiveStore {
     return this.#loaded;
   }
 
-  async #save(entries) {
-    const data = { version: FILE_VERSION, entries };
+  async #save(entries, workspaceSettings = this.workspaceSettings) {
+    const data = { version: FILE_VERSION, entries, workspaceSettings };
     await IOUtils.writeJSON(this.#path, data, { tmpPath: `${this.#path}.tmp` });
     this.#dirty = false;
   }
 
-  async #commit(entries, { ignoreWriteFailure = false } = {}) {
+  async #commit(
+    entries,
+    { workspaceSettings = this.workspaceSettings, ignoreWriteFailure = false } = {}
+  ) {
     const sorted = [...entries].sort(byArchivedAtDesc);
+    const nextWorkspaceSettings = structuredClone(workspaceSettings);
     try {
-      await this.#save(sorted);
+      await this.#save(sorted, nextWorkspaceSettings);
     } catch (e) {
       if (!ignoreWriteFailure) {
         throw e;
@@ -185,6 +200,7 @@ class TabArchiveStore {
       console.error("Zen Tab Archive: will retry saving archive", e);
     }
     this.entries = sorted;
+    this.workspaceSettings = nextWorkspaceSettings;
     Services.obs.notifyObservers(null, CHANGED_TOPIC);
   }
 
@@ -192,6 +208,63 @@ class TabArchiveStore {
     const run = this.#queue.then(fn, fn);
     this.#queue = run.catch(() => {});
     return run;
+  }
+
+  // --- Per-Workspace Settings ------------------------------------------------
+
+  /** @returns {{ mode: "default"|"disabled"|"custom", archiveAfter?: string }} */
+  getWorkspaceSetting(workspaceId) {
+    if (!workspaceId || !this.workspaceSettings[workspaceId]) {
+      return { mode: "default" };
+    }
+    return { ...this.workspaceSettings[workspaceId] };
+  }
+
+  /**
+   * Resolves the effective auto-archive threshold for a workspace, or null if disabled.
+   *
+   * @param {string|null|undefined} workspaceId
+   * @param {{ ignoreGlobalEnabled?: boolean, ignoreSpaceDisabled?: boolean }} [options]
+   * @returns {number|null}
+   */
+  getEffectiveThresholdMs(
+    workspaceId,
+    { ignoreGlobalEnabled = false, ignoreSpaceDisabled = false } = {}
+  ) {
+    return resolveSpaceThresholdMs(workspaceId, this.workspaceSettings, {
+      globalEnabled: this.isAutoArchiveEnabled(),
+      globalThresholdMs: this.getThresholdMs(),
+      ignoreGlobalEnabled,
+      ignoreSpaceDisabled,
+    });
+  }
+
+  /**
+   * Sets or clears a workspace-specific auto-archive policy.
+   *
+   * @param {string} workspaceId
+   * @param {{ mode: "default"|"disabled"|"custom", archiveAfter?: string }} setting
+   */
+  setWorkspaceSetting(workspaceId, setting) {
+    return this.#enqueue(async () => {
+      if (typeof workspaceId !== "string" || !workspaceId) {
+        throw new Error("Invalid workspaceId");
+      }
+      if (!validWorkspaceSetting(setting)) {
+        throw new Error("Invalid workspace setting");
+      }
+      await this.load();
+      const next = { ...this.workspaceSettings };
+      if (setting.mode === "default") {
+        delete next[workspaceId];
+      } else if (setting.mode === "disabled") {
+        next[workspaceId] = { mode: "disabled" };
+      } else {
+        next[workspaceId] = { mode: "custom", archiveAfter: setting.archiveAfter.trim() };
+      }
+      await this.#commit(this.entries, { workspaceSettings: next });
+      this.#rescheduleTimer();
+    });
   }
 
   // --- CRUD & Pruning --------------------------------------------------------
@@ -358,8 +431,16 @@ class TabArchiveStore {
   }
 
   #computeSweepIntervalMs() {
-    const threshold = this.getThresholdMs();
-    return Math.max(MIN_SWEEP_INTERVAL_MS, Math.min(DEFAULT_SWEEP_INTERVAL_MS, Math.floor(threshold / 4)));
+    let shortest = this.getThresholdMs();
+    for (const setting of Object.values(this.workspaceSettings)) {
+      if (setting?.mode === "custom") {
+        const parsed = parseDuration(setting.archiveAfter);
+        if (typeof parsed === "number" && parsed > 0) {
+          shortest = Math.min(shortest, Math.max(MIN_ARCHIVE_AFTER_MS, parsed));
+        }
+      }
+    }
+    return Math.max(MIN_SWEEP_INTERVAL_MS, Math.min(DEFAULT_SWEEP_INTERVAL_MS, Math.floor(shortest / 4)));
   }
 
   #rescheduleTimer() {
@@ -380,12 +461,12 @@ class TabArchiveStore {
   }
 
   /**
-   * Runs one auto-archive pass across all registered normal windows.
+   * Runs one auto-archive pass across all registered normal windows (or a single workspace).
    * Returns the total number of tabs archived.
    *
-   * @param {{ force?: boolean }} [options] - When force=true, runs even if auto-archive is disabled.
+   * @param {{ force?: boolean, workspaceId?: string|null }} [options]
    */
-  async runAutoArchiveSweep({ force = false } = {}) {
+  async runAutoArchiveSweep({ force = false, workspaceId = null } = {}) {
     if (
       this.#shuttingDown ||
       (!force && (!this.#startupDone || !this.isAutoArchiveEnabled())) ||
@@ -396,9 +477,18 @@ class TabArchiveStore {
     this.#sweeping = true;
     try {
       await this.load();
-      const thresholdMs = this.getThresholdMs();
       const skipAudible = this.shouldSkipAudible();
       const showToast = force ? true : this.shouldShowAutoToast();
+      const getThresholdMs = desc => {
+        const wsId = desc?.workspaceId ?? null;
+        if (workspaceId && wsId !== workspaceId) {
+          return null;
+        }
+        return this.getEffectiveThresholdMs(wsId, {
+          ignoreGlobalEnabled: force,
+          ignoreSpaceDisabled: force && !!workspaceId,
+        });
+      };
       let archivedCount = 0;
 
       for (const [win, hooks] of [...this.#windows]) {
@@ -407,7 +497,8 @@ class TabArchiveStore {
         }
         try {
           const entries = await hooks.scanAndArchive({
-            thresholdMs,
+            workspaceId,
+            getThresholdMs,
             skipAudible,
             showToast,
           });

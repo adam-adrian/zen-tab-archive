@@ -1,5 +1,6 @@
-/* Pure logic for Zen Tab Archive: duration parsing, auto-archive eligibility,
- * split-view grouping, sorting, and retention pruning.
+/* Pure logic for Zen Tab Archive: duration parsing, per-workspace policies,
+ * auto-archive eligibility, countdown calculation, split-view grouping,
+ * sorting, and retention pruning.
  *
  * Kept free of Mozilla/Firefox globals so it can be shared between the browser
  * runtime (TabArchive.sys.mjs / zen-tab-archive.uc.mjs) and Node unit tests.
@@ -15,6 +16,18 @@ export const MS = Object.freeze({
 export const MIN_ARCHIVE_AFTER_MS = MS.m;
 export const DEFAULT_ARCHIVE_AFTER_MS = 12 * MS.h;
 export const DEFAULT_RETENTION_MS = 30 * MS.d;
+
+export const WORKSPACE_DURATION_PRESETS = Object.freeze([
+  "1h",
+  "3h",
+  "6h",
+  "12h",
+  "24h",
+  "3d",
+  "7d",
+  "14d",
+  "30d",
+]);
 
 const DURATION_RE = /^(\d+(?:\.\d+)?)\s*([mhdw])$/i;
 const BLANK_URLS = new Set(["", "about:blank", "about:newtab", "about:home"]);
@@ -84,6 +97,115 @@ export function resolveDurationMs(
 }
 
 /**
+ * Formats a positive millisecond duration compactly for UI labels (e.g. "4h 20m", "2d 3h", "< 1m").
+ * Returns null if ms <= 0 or non-finite.
+ *
+ * @param {number} ms
+ * @returns {string|null}
+ */
+export function formatDurationShort(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return null;
+  }
+  if (ms < MS.m) {
+    return "< 1m";
+  }
+  const totalMins = Math.ceil(ms / MS.m);
+  if (totalMins < 60) {
+    return `${totalMins}m`;
+  }
+  const totalHours = Math.floor(totalMins / 60);
+  const remMins = totalMins % 60;
+  if (totalHours < 24) {
+    return remMins ? `${totalHours}h ${remMins}m` : `${totalHours}h`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours ? `${days}d ${remHours}h` : `${days}d`;
+}
+
+/**
+ * Validates a single per-workspace archive setting object.
+ *
+ * @param {unknown} setting
+ * @returns {boolean}
+ */
+export function validWorkspaceSetting(setting) {
+  if (!setting || typeof setting !== "object" || Array.isArray(setting)) {
+    return false;
+  }
+  if (setting.mode === "disabled" || setting.mode === "default") {
+    return true;
+  }
+  if (setting.mode === "custom") {
+    const parsed = parseDuration(setting.archiveAfter);
+    return typeof parsed === "number" && parsed >= MIN_ARCHIVE_AFTER_MS;
+  }
+  return false;
+}
+
+/**
+ * Validates the persisted workspaceSettings map.
+ *
+ * @param {unknown} map
+ * @returns {boolean}
+ */
+export function validWorkspaceSettings(map) {
+  if (map === undefined) {
+    return true;
+  }
+  if (!map || typeof map !== "object" || Array.isArray(map)) {
+    return false;
+  }
+  return Object.entries(map).every(
+    ([key, val]) => typeof key === "string" && key.length > 0 && validWorkspaceSetting(val)
+  );
+}
+
+/**
+ * Resolves the effective auto-archive threshold in ms for a specific workspace.
+ * Returns null if auto-archive is disabled globally or for this workspace.
+ *
+ * @param {string|null|undefined} workspaceId
+ * @param {Record<string, { mode: string, archiveAfter?: string }>} workspaceSettings
+ * @param {{
+ *   globalEnabled: boolean,
+ *   globalThresholdMs: number,
+ *   ignoreGlobalEnabled?: boolean,
+ *   ignoreSpaceDisabled?: boolean,
+ * }} options
+ * @returns {number|null}
+ */
+export function resolveSpaceThresholdMs(
+  workspaceId,
+  workspaceSettings,
+  {
+    globalEnabled,
+    globalThresholdMs,
+    ignoreGlobalEnabled = false,
+    ignoreSpaceDisabled = false,
+  }
+) {
+  if (!globalEnabled && !ignoreGlobalEnabled) {
+    return null;
+  }
+  const setting = workspaceId ? workspaceSettings?.[workspaceId] : null;
+  if (!setting || setting.mode === "default") {
+    return globalThresholdMs;
+  }
+  if (setting.mode === "disabled") {
+    return ignoreSpaceDisabled ? globalThresholdMs : null;
+  }
+  if (setting.mode === "custom") {
+    const parsed = parseDuration(setting.archiveAfter);
+    if (typeof parsed === "number" && parsed > 0) {
+      return Math.max(MIN_ARCHIVE_AFTER_MS, parsed);
+    }
+  }
+  return globalThresholdMs;
+}
+
+/**
  * Checks whether an archived entry object has a valid schema.
  *
  * @param {unknown} entry
@@ -148,14 +270,13 @@ export function isBlankOrInternalUrl(url) {
 }
 
 /**
- * Checks whether a single tab descriptor is eligible for automatic archiving
- * (ignoring split-view peer coordination, which is handled at group level).
+ * Checks whether a single tab descriptor passes all non-time auto-archive exclusions.
  *
  * @param {object} desc
- * @param {{ now: number, thresholdMs: number, skipAudible?: boolean }} options
+ * @param {{ skipAudible?: boolean }} [options]
  * @returns {boolean}
  */
-export function isTabEligibleForAutoArchive(desc, { now, thresholdMs, skipAudible = true }) {
+export function isTabAutoArchiveEligibleBase(desc, { skipAudible = true } = {}) {
   if (!desc || desc.isPrivate) {
     return false;
   }
@@ -181,19 +302,50 @@ export function isTabEligibleForAutoArchive(desc, { now, thresholdMs, skipAudibl
   if (isBlankOrInternalUrl(desc.url)) {
     return false;
   }
-  if (!Number.isFinite(desc.lastAccessed) || desc.lastAccessed <= 0) {
+  return Number.isFinite(desc.lastAccessed) && desc.lastAccessed > 0;
+}
+
+function thresholdFor(desc, { thresholdMs, getThresholdMs }) {
+  const value = typeof getThresholdMs === "function" ? getThresholdMs(desc) : thresholdMs;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/**
+ * Checks whether a single tab descriptor is eligible for automatic archiving
+ * (ignoring split-view peer coordination, which is handled at group level).
+ *
+ * @param {object} desc
+ * @param {{
+ *   now: number,
+ *   thresholdMs?: number,
+ *   getThresholdMs?: (desc: object) => number|null,
+ *   skipAudible?: boolean,
+ * }} options
+ * @returns {boolean}
+ */
+export function isTabEligibleForAutoArchive(desc, options) {
+  if (!isTabAutoArchiveEligibleBase(desc, options)) {
     return false;
   }
-  return now - desc.lastAccessed >= thresholdMs;
+  const threshold = thresholdFor(desc, options);
+  if (threshold === null) {
+    return false;
+  }
+  return options.now - desc.lastAccessed >= threshold;
 }
 
 /**
  * Selects tab descriptors that should be auto-archived, honoring Arc-style
- * split-view rules: a split group is only archived if every tab in that split
- * group is eligible and inactive past the threshold.
+ * split-view rules and per-workspace thresholds: a split group is only archived
+ * if every tab in that split group is eligible and inactive past its threshold.
  *
  * @param {object[]} descriptors
- * @param {{ now: number, thresholdMs: number, skipAudible?: boolean }} options
+ * @param {{
+ *   now: number,
+ *   thresholdMs?: number,
+ *   getThresholdMs?: (desc: object) => number|null,
+ *   skipAudible?: boolean,
+ * }} options
  * @returns {object[]}
  */
 export function selectAutoArchiveCandidates(descriptors, options) {
@@ -227,4 +379,63 @@ export function selectAutoArchiveCandidates(descriptors, options) {
   }
 
   return eligible;
+}
+
+/**
+ * Computes milliseconds remaining until a specific tab will be auto-archived,
+ * taking its workspace policy and split-view peers into account.
+ * Returns null if the tab is excluded from auto-archive, or 0 if already due.
+ *
+ * @param {object} targetDesc
+ * @param {object[]} allDescriptors
+ * @param {{
+ *   now: number,
+ *   thresholdMs?: number,
+ *   getThresholdMs?: (desc: object) => number|null,
+ *   skipAudible?: boolean,
+ * }} options
+ * @returns {number|null}
+ */
+export function computeAutoArchiveRemainingMs(targetDesc, allDescriptors, options) {
+  if (!isTabAutoArchiveEligibleBase(targetDesc, options)) {
+    return null;
+  }
+  const ownThreshold = thresholdFor(targetDesc, options);
+  if (ownThreshold === null) {
+    return null;
+  }
+
+  const hasSplit =
+    targetDesc.splitGroupId !== null &&
+    targetDesc.splitGroupId !== undefined &&
+    targetDesc.splitGroupId !== "";
+
+  if (!hasSplit) {
+    return Math.max(0, targetDesc.lastAccessed + ownThreshold - options.now);
+  }
+
+  const groupKey = String(targetDesc.splitGroupId);
+  const peers = allDescriptors.filter(
+    d =>
+      d?.splitGroupId !== null &&
+      d?.splitGroupId !== undefined &&
+      d?.splitGroupId !== "" &&
+      String(d.splitGroupId) === groupKey
+  );
+  if (!peers.length) {
+    return Math.max(0, targetDesc.lastAccessed + ownThreshold - options.now);
+  }
+
+  let latestArchiveAt = 0;
+  for (const peer of peers) {
+    if (!isTabAutoArchiveEligibleBase(peer, options)) {
+      return null;
+    }
+    const peerThreshold = thresholdFor(peer, options);
+    if (peerThreshold === null) {
+      return null;
+    }
+    latestArchiveAt = Math.max(latestArchiveAt, peer.lastAccessed + peerThreshold);
+  }
+  return Math.max(0, latestArchiveAt - options.now);
 }

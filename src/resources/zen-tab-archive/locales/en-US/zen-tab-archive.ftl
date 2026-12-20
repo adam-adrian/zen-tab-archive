@@ -12,14 +12,45 @@ zen-tab-archive-library-empty = No archived tabs yet
 zen-tab-archive-library-no-results = No matching archived tabs
 zen-tab-archive-library-sweep-now =
     .label = Archive inactive tabs now
+zen-tab-archive-library-restore-all =
+    .label = Restore all archived tabs
+zen-tab-archive-library-restore-matching =
+    .label = Restore matching tabs
 zen-tab-archive-library-clear-all =
     .label = Clear all archived tabs
+zen-tab-archive-library-clear-matching =
+    .label = Clear matching tabs
 
 zen-tab-archive-context-menu =
     .label = { $tabCount ->
         [one] Archive Tab
        *[other] Archive { $tabCount } Tabs
     }
+zen-tab-archive-context-menu-in =
+    .label = Archive Tab (auto-archive in { $when })
+zen-tab-archive-context-menu-due =
+    .label = Archive Tab (auto-archive soon)
+
+zen-tab-archive-workspace-menu =
+    .label = Tab Archive
+zen-tab-archive-workspace-default =
+    .label = Use Global Default ({ $duration })
+zen-tab-archive-workspace-default-off =
+    .label = Use Global Default (Off)
+zen-tab-archive-workspace-disabled =
+    .label = Disable Auto-Archive
+zen-tab-archive-workspace-custom =
+    .label = Custom…
+zen-tab-archive-workspace-custom-active =
+    .label = Custom ({ $duration })…
+zen-tab-archive-workspace-custom-title = Custom Auto-Archive Duration
+zen-tab-archive-workspace-custom-prompt = Archive inactive tabs in this Space after (e.g. 30m, 12h, 2d, 1w):
+zen-tab-archive-workspace-sweep =
+    .label = Archive Inactive Tabs in Space
+zen-tab-archive-workspace-archive-all =
+    .label = Archive All Unpinned Tabs in Space
+zen-tab-archive-workspace-show =
+    .label = Show Archived Tabs for Space
 
 zen-tab-archive-menubar-archive =
     .label = Archive Tab
@@ -41,6 +72,8 @@ zen-tab-archive-row-menu-restore-background =
     .label = Restore in Background
 zen-tab-archive-row-menu-restore-current-space =
     .label = Restore in Current Space
+zen-tab-archive-row-menu-restore-to-space =
+    .label = Restore to Space
 zen-tab-archive-row-menu-restore-keep =
     .label = Restore & Keep in Archive
 zen-tab-archive-row-menu-restore-remove =
@@ -66,6 +99,8 @@ zen-tab-archive-toast-cleared = { $tabCount ->
    *[other] Cleared { $tabCount } archived tabs
 }
 zen-tab-archive-toast-none-inactive = No inactive tabs to archive
+zen-tab-archive-toast-none-unpinned = No unpinned tabs to archive in this Space
+zen-tab-archive-toast-invalid-duration = Invalid duration (use e.g. 30m, 12h, 2d)
 zen-tab-archive-toast-failed = Could not save archived tabs
 zen-tab-archive-toast-restore-failed = Could not restore archived tab
 zen-tab-archive-toast-save-failed = Could not save archive changes
