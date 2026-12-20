@@ -54,7 +54,7 @@ class TabArchiveStore {
   #startupTimer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
   #startupDone = false;
   #shuttingDown = false;
-  #sweeping = false;
+  #sweepPromise = null;
 
   constructor() {
     this.#registerL10n();
@@ -267,6 +267,39 @@ class TabArchiveStore {
     });
   }
 
+  /**
+   * Removes persisted per-workspace overrides for Spaces that no longer exist.
+   * No-ops if `validWorkspaceIds` is empty so startup races cannot wipe settings.
+   *
+   * @param {string[]} validWorkspaceIds
+   * @returns {Promise<string[]>} Removed workspace IDs
+   */
+  pruneWorkspaceSettings(validWorkspaceIds) {
+    return this.#enqueue(async () => {
+      if (!Array.isArray(validWorkspaceIds) || !validWorkspaceIds.length) {
+        return [];
+      }
+      await this.load();
+      const valid = new Set(validWorkspaceIds.filter(id => typeof id === "string" && id));
+      if (!valid.size) {
+        return [];
+      }
+      const removed = Object.keys(this.workspaceSettings).filter(id => !valid.has(id));
+      if (!removed.length) {
+        return [];
+      }
+      const next = {};
+      for (const [id, setting] of Object.entries(this.workspaceSettings)) {
+        if (valid.has(id)) {
+          next[id] = setting;
+        }
+      }
+      await this.#commit(this.entries, { workspaceSettings: next });
+      this.#rescheduleTimer();
+      return removed;
+    });
+  }
+
   // --- CRUD & Pruning --------------------------------------------------------
 
   get(id) {
@@ -431,6 +464,9 @@ class TabArchiveStore {
   }
 
   #computeSweepIntervalMs() {
+    if (!this.isAutoArchiveEnabled()) {
+      return DEFAULT_SWEEP_INTERVAL_MS;
+    }
     let shortest = this.getThresholdMs();
     for (const setting of Object.values(this.workspaceSettings)) {
       if (setting?.mode === "custom") {
@@ -467,15 +503,20 @@ class TabArchiveStore {
    * @param {{ force?: boolean, workspaceId?: string|null }} [options]
    */
   async runAutoArchiveSweep({ force = false, workspaceId = null } = {}) {
-    if (
-      this.#shuttingDown ||
-      (!force && (!this.#startupDone || !this.isAutoArchiveEnabled())) ||
-      this.#sweeping
-    ) {
+    if (this.#shuttingDown || (!force && (!this.#startupDone || !this.isAutoArchiveEnabled()))) {
       return 0;
     }
-    this.#sweeping = true;
-    try {
+    while (this.#sweepPromise) {
+      if (!force) {
+        return 0;
+      }
+      await this.#sweepPromise;
+      if (this.#shuttingDown) {
+        return 0;
+      }
+    }
+
+    const run = (async () => {
       await this.load();
       const skipAudible = this.shouldSkipAudible();
       const showToast = force ? true : this.shouldShowAutoToast();
@@ -510,8 +551,15 @@ class TabArchiveStore {
         }
       }
       return archivedCount;
+    })();
+
+    this.#sweepPromise = run;
+    try {
+      return await run;
     } finally {
-      this.#sweeping = false;
+      if (this.#sweepPromise === run) {
+        this.#sweepPromise = null;
+      }
     }
   }
 

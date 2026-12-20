@@ -49,6 +49,7 @@ const fallbackAccessTime = new WeakMap();
 const archivingTabs = new WeakSet();
 const splitGroupKeys = new WeakMap();
 let nextSplitGroupKey = 0;
+let pendingSpaceFilter = null;
 
 // --- Helpers -----------------------------------------------------------------
 
@@ -254,14 +255,18 @@ async function toast(messageId, { button, ...options } = {}) {
             }
           } catch {
             action.disabled = false;
-            saveFailed();
+            if (button.errorToastId) {
+              toast(button.errorToastId, { timeout: 4000 });
+            } else {
+              saveFailed();
+            }
           }
         },
       };
     }
     const shown = manager?.showToast(messageId, options);
     const action = document.querySelector(
-      `#zen-toast-container .zen-toast:has(label[data-l10n-id="${messageId}"]) > button`
+      `#zen-toast-container .zen-toast:has(label[data-l10n-id="${messageId}"]) > :is(button, toolbarbutton)`
     );
     if (action && button) {
       const label = button.labelId ?? "zen-tab-archive-toast-undo";
@@ -534,12 +539,15 @@ async function archiveTabs(tabs, { reason = "manual", showToast = true, skipAudi
   }
 }
 
-function filterValidAutoSplitGroups(tabs, skipAudible) {
+function filterValidAutoSplitGroups(tabs, skipAudible, { rejectBlank = false, now = Date.now() } = {}) {
   const disqualifiedGroups = new Set();
   const kept = [];
   for (const tab of tabs) {
     const groupId = getSplitGroupId(tab);
-    if (!isAutoArchivableTabState(tab, skipAudible)) {
+    const eligible =
+      isAutoArchivableTabState(tab, skipAudible) &&
+      (!rejectBlank || !isBlankOrInternalUrl(describeTab(tab, now, { skipAudible }).url));
+    if (!eligible) {
       if (groupId) {
         disqualifiedGroups.add(groupId);
       }
@@ -578,19 +586,41 @@ async function archiveReservedTabs(tabs, { reason, showToast, skipAudible }) {
     }
     const built = [];
     const keptTabs = [];
+    const failedGroups = new Set();
     for (const tab of tabs) {
       try {
         built.push(entryFromTab(tab, { reason, now }));
         keptTabs.push(tab);
       } catch (e) {
         console.warn("Zen Tab Archive: skipped unrestorable tab", e);
+        if (reason === "auto") {
+          const groupId = getSplitGroupId(tab);
+          if (groupId) {
+            failedGroups.add(groupId);
+          }
+        }
       }
     }
-    if (!built.length) {
+    if (reason === "auto" && failedGroups.size) {
+      const atomicEntries = [];
+      const atomicTabs = [];
+      for (let i = 0; i < keptTabs.length; i++) {
+        const groupId = getSplitGroupId(keptTabs[i]);
+        if (groupId && failedGroups.has(groupId)) {
+          continue;
+        }
+        atomicTabs.push(keptTabs[i]);
+        atomicEntries.push(built[i]);
+      }
+      tabs = atomicTabs;
+      entries = atomicEntries;
+    } else {
+      tabs = keptTabs;
+      entries = built;
+    }
+    if (!entries.length) {
       return [];
     }
-    tabs = keptTabs;
-    entries = built;
     await TabArchive.add(entries);
   } catch (e) {
     console.error("Zen Tab Archive: could not save, tabs stay open", e);
@@ -651,6 +681,7 @@ async function archiveReservedTabs(tabs, { reason, showToast, skipAudible }) {
       button: {
         id: `zen-tab-archive-toast-undo-${reason}`,
         labelId: "zen-tab-archive-toast-undo",
+        errorToastId: "zen-tab-archive-toast-restore-failed",
         command: async () => {
           if (copies.length) {
             await TabArchive.remove(copies);
@@ -716,10 +747,7 @@ async function archiveAllUnpinnedInSpace(workspaceId) {
     const wsId = tab.getAttribute("zen-workspace-id") || window.gZenWorkspaces?.activeWorkspace || "";
     return wsId === workspaceId;
   });
-  const eligible = filterValidAutoSplitGroups(spaceTabs, skipAudible).filter(tab => {
-    const desc = describeTab(tab, now, { skipAudible });
-    return !isBlankOrInternalUrl(desc.url);
-  });
+  const eligible = filterValidAutoSplitGroups(spaceTabs, skipAudible, { rejectBlank: true, now });
   if (!eligible.length) {
     toast("zen-tab-archive-toast-none-unpinned", { timeout: 3000 });
     return [];
@@ -734,12 +762,13 @@ async function openArchivedForSpace(workspaceId) {
     showArchivedTabs();
     return;
   }
+  pendingSpaceFilter = workspaceId || null;
   if (!Library.isLibraryOpen || library.activeTab !== SECTION_ID) {
     Library.toggle(SECTION_ID);
   }
   await library.updateComplete;
   const section = document.querySelector("zen-tab-archive-library-section");
-  section?.filterBySpace?.(workspaceId);
+  section?.applyPendingSpaceFilter?.();
 }
 
 function restoreOneEntry(entry, index, { targetWorkspaceId = null } = {}) {
@@ -879,6 +908,7 @@ function archiveSelectedTabs() {
 }
 
 function showArchivedTabs() {
+  pendingSpaceFilter = null;
   const Library = customElements.get("zen-library");
   const library = document.querySelector("zen-library");
   if (Library?.toggle && Library.isAvailable !== false && library?.zenLibrarySections?.[SECTION_ID]) {
@@ -1081,10 +1111,10 @@ function setupWorkspaceContextMenu() {
     let target = null;
     try {
       target = (
-        workspaceMenu.triggerNode ||
         event.target.anchorNode ||
+        workspaceMenu.triggerNode ||
         event.explicitOriginalTarget
-      )?.closest("toolbarbutton");
+      )?.closest?.("[zen-workspace-id]");
     } catch {}
     contextWorkspaceId =
       target?.getAttribute("zen-workspace-id") || window.gZenWorkspaces?.activeWorkspace || "";
@@ -1147,6 +1177,7 @@ function setupWorkspaceContextMenu() {
       type: "radio",
       name: "zen-tab-archive-ws-policy",
       checked: setting.mode === "default",
+      disabled: !globalEnabled,
       "data-l10n-id": globalEnabled
         ? "zen-tab-archive-workspace-default"
         : "zen-tab-archive-workspace-default-off",
@@ -1160,6 +1191,7 @@ function setupWorkspaceContextMenu() {
       type: "radio",
       name: "zen-tab-archive-ws-policy",
       checked: setting.mode === "disabled",
+      disabled: !globalEnabled,
       "data-l10n-id": "zen-tab-archive-workspace-disabled",
       oncommand: () =>
         TabArchive.setWorkspaceSetting(wsId, { mode: "disabled" }).catch(saveFailed),
@@ -1172,6 +1204,7 @@ function setupWorkspaceContextMenu() {
           type: "radio",
           name: "zen-tab-archive-ws-policy",
           checked: setting.mode === "custom" && activeCustom === preset,
+          disabled: !globalEnabled,
           label: preset,
           oncommand: () =>
             TabArchive.setWorkspaceSetting(wsId, { mode: "custom", archiveAfter: preset }).catch(
@@ -1186,6 +1219,7 @@ function setupWorkspaceContextMenu() {
         type: "radio",
         name: "zen-tab-archive-ws-policy",
         checked: isCustomNonPreset,
+        disabled: !globalEnabled,
         "data-l10n-id": isCustomNonPreset
           ? "zen-tab-archive-workspace-custom-active"
           : "zen-tab-archive-workspace-custom",
@@ -1270,7 +1304,8 @@ async function setupLibrarySection() {
         },
       ];
       const section = document.querySelector("zen-tab-archive-library-section");
-      const filtered = section?.hasActiveFilters?.() ?? false;
+      const isShowing = section?.hasAttribute("showing") ?? false;
+      const filtered = isShowing && (section?.hasActiveFilters?.() ?? false);
       const targetEntries = filtered ? section.getVisibleEntries() : TabArchive.entries;
 
       if (targetEntries.length) {
@@ -1281,7 +1316,11 @@ async function setupLibrarySection() {
           separatorBefore: true,
           command: async () => {
             const ids = targetEntries.map(entry => entry.id);
-            await TabArchive.restore(ids, { window, select: false }).catch(e => {
+            await TabArchive.restore(ids, {
+              window,
+              select: false,
+              keepLibraryOpen: true,
+            }).catch(e => {
               console.error("Zen Tab Archive: bulk restore failed", e);
               toast("zen-tab-archive-toast-restore-failed", { timeout: 4000 });
             });
@@ -1346,13 +1385,20 @@ async function setupLibrarySection() {
       this.#ticker = setInterval(() => this.requestUpdate(), 60_000);
     }
 
+    firstUpdated(changedProperties) {
+      super.firstUpdated?.(changedProperties);
+      this.applyPendingSpaceFilter();
+    }
+
     onShown() {
       super.onShown?.();
+      this.applyPendingSpaceFilter();
       this.#startTicker();
     }
 
     onLibraryOpened() {
       super.onLibraryOpened?.();
+      this.applyPendingSpaceFilter();
       this.#startTicker();
     }
 
@@ -1400,20 +1446,48 @@ async function setupLibrarySection() {
       return groups;
     }
 
+    #pruneStaleSpaceFilters(list = spaces()) {
+      const validIds = list.length > 1 ? new Set(list.map(space => space.uuid)) : null;
+      let changed = false;
+      for (const key of [...this.activeFilters]) {
+        if (key.startsWith("space:")) {
+          const wsId = key.slice(6);
+          if (!validIds || !validIds.has(wsId)) {
+            this.activeFilters.delete(key);
+            changed = true;
+          }
+        }
+      }
+      return changed;
+    }
+
+    applyPendingSpaceFilter() {
+      if (!pendingSpaceFilter) {
+        return;
+      }
+      const wsId = pendingSpaceFilter;
+      pendingSpaceFilter = null;
+      this.filterBySpace(wsId);
+    }
+
     filterBySpace(workspaceId) {
       if (!workspaceId) {
         return;
       }
+      const list = spaces();
       for (const key of [...this.activeFilters]) {
         if (key.startsWith("space:")) {
           this.activeFilters.delete(key);
         }
       }
-      this.activeFilters.add(`space:${workspaceId}`);
+      if (list.length > 1 && list.some(space => space.uuid === workspaceId)) {
+        this.activeFilters.add(`space:${workspaceId}`);
+      }
       this.requestUpdate();
     }
 
     hasActiveFilters() {
+      this.#pruneStaleSpaceFilters();
       return Boolean(this.searchQuery?.trim()) || this.activeFilters.size > 0;
     }
 
@@ -1422,6 +1496,7 @@ async function setupLibrarySection() {
     }
 
     #entries(list) {
+      this.#pruneStaleSpaceFilters(list);
       const query = this.searchQuery.toLowerCase();
       const spaceFilter = list
         .filter(space => this.isFilterActive("space", space.uuid))
@@ -1864,6 +1939,11 @@ async function init() {
 
   if (window.closed) {
     return;
+  }
+
+  const currentSpaces = spaces();
+  if (currentSpaces.length) {
+    TabArchive.pruneWorkspaceSettings(currentSpaces.map(space => space.uuid)).catch(console.error);
   }
 
   TabArchive.registerWindow(window, {

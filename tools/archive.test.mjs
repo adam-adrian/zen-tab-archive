@@ -662,8 +662,11 @@ test("formatDurationShort, workspace policy resolution, and countdown calculatio
   assert.equal(validWorkspaceSetting({ mode: "default" }), true);
   assert.equal(validWorkspaceSetting({ mode: "disabled" }), true);
   assert.equal(validWorkspaceSetting({ mode: "custom", archiveAfter: "2h" }), true);
+  assert.equal(validWorkspaceSetting({ mode: "custom", archiveAfter: 120_000 }), false);
   assert.equal(validWorkspaceSetting({ mode: "custom", archiveAfter: "bogus" }), false);
   assert.equal(validWorkspaceSettings({ ws1: { mode: "disabled" } }), true);
+  assert.equal(validWorkspaceSettings({ ws1: { mode: "default" } }), false);
+  assert.equal(validWorkspaceSettings({ ws1: { mode: "custom", archiveAfter: 120_000 } }), false);
   assert.equal(validWorkspaceSettings({ "": { mode: "disabled" } }), false);
 
   const wsSettings = {
@@ -740,6 +743,28 @@ test("formatDurationShort, workspace policy resolution, and countdown calculatio
     computeAutoArchiveRemainingMs(splitA, [splitA, splitPinned], { now, getThresholdMs }),
     null
   );
+
+  // Split view with mixed-workspace peers uses each peer's own space threshold
+  const splitSlowSpace = makeTabDesc({
+    id: "ss",
+    workspaceId: "wsOther",
+    splitGroupId: "sg1",
+    lastAccessed: now - 3 * MS.h, // 9h left in 12h space vs 30m left for splitA in 2h space
+  });
+  assert.equal(
+    computeAutoArchiveRemainingMs(splitA, [splitA, splitSlowSpace], { now, getThresholdMs }),
+    9 * MS.h
+  );
+  const splitDisabledSpace = makeTabDesc({
+    id: "sd",
+    workspaceId: "wsDisabled",
+    splitGroupId: "sg1",
+    lastAccessed: now - 5 * MS.d,
+  });
+  assert.equal(
+    computeAutoArchiveRemainingMs(splitA, [splitA, splitDisabledSpace], { now, getThresholdMs }),
+    null
+  );
 });
 
 test("TabArchive persists workspaceSettings, adjusts timer interval, and scopes per-workspace sweeps", async () => {
@@ -799,6 +824,82 @@ test("TabArchive persists workspaceSettings, adjusts timer interval, and scopes 
     await TabArchive.setWorkspaceSetting("ws-fast", { mode: "default" });
     assert.deepEqual(TabArchive.getWorkspaceSetting("ws-fast"), { mode: "default" });
     assert.equal(timers[0].delay, 5 * MS.m);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("TabArchive enforces global master switch timer, forced sweep queueing, workspace pruning, and wake", async () => {
+  const h = await createStoreHarness({
+    "zen.tab-archive.archive-after": "12h",
+  });
+  try {
+    const { TabArchive, prefs, timers } = h;
+    await TabArchive.load();
+
+    // Numeric archiveAfter is rejected cleanly instead of throwing TypeError on .trim()
+    await assert.rejects(
+      () => TabArchive.setWorkspaceSetting("ws-num", { mode: "custom", archiveAfter: 120_000 }),
+      /Invalid workspace setting/
+    );
+
+    // Master switch off keeps repeating sweep timer at 5m despite short per-Space override
+    await TabArchive.setWorkspaceSetting("ws-fast", { mode: "custom", archiveAfter: "2m" });
+    await TabArchive.setWorkspaceSetting("ws-gone", { mode: "custom", archiveAfter: "1m" });
+    assert.equal(timers[0].delay, 30_000);
+
+    prefs.set("zen.tab-archive.enabled", false);
+    TabArchive.observe(null, "nsPref:changed", "zen.tab-archive.enabled");
+    assert.equal(timers[0].delay, 5 * MS.m);
+
+    prefs.set("zen.tab-archive.enabled", true);
+    TabArchive.observe(null, "nsPref:changed", "zen.tab-archive.enabled");
+    assert.equal(timers[0].delay, 30_000);
+
+    // Pruning deleted workspaces no-ops on empty list and removes stale keys otherwise
+    assert.deepEqual(await TabArchive.pruneWorkspaceSettings([]), []);
+    assert.ok(TabArchive.workspaceSettings["ws-gone"]);
+    assert.deepEqual(await TabArchive.pruneWorkspaceSettings(["ws-fast"]), ["ws-gone"]);
+    assert.equal(TabArchive.workspaceSettings["ws-gone"], undefined);
+    assert.deepEqual(TabArchive.workspaceSettings["ws-fast"], {
+      mode: "custom",
+      archiveAfter: "2m",
+    });
+
+    // Forced sweep awaits an in-flight background sweep instead of silently returning 0
+    let releaseFirst;
+    let calls = 0;
+    const fakeWin = { closed: false };
+    TabArchive.registerWindow(fakeWin, {
+      async scanAndArchive() {
+        calls++;
+        if (calls === 1) {
+          await new Promise(resolve => {
+            releaseFirst = resolve;
+          });
+          return [makeEntry("bg-1")];
+        }
+        return [makeEntry(`forced-${calls}`)];
+      },
+    });
+    TabArchive.startupDone();
+
+    const bgSweep = TabArchive.runAutoArchiveSweep();
+    // Wait a tick so bgSweep enters scanAndArchive
+    await new Promise(r => setTimeout(r, 5));
+    // Non-forced sweep while busy bails immediately
+    assert.equal(await TabArchive.runAutoArchiveSweep(), 0);
+    // Forced sweep queues behind bgSweep and runs right after
+    const forcedSweep = TabArchive.runAutoArchiveSweep({ force: true });
+    releaseFirst();
+    assert.equal(await bgSweep, 1);
+    assert.equal(await forcedSweep, 1);
+    assert.equal(calls, 2);
+
+    // wake_notification triggers another sweep
+    TabArchive.observe(null, "wake_notification", "");
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(calls, 3);
   } finally {
     await h.cleanup();
   }

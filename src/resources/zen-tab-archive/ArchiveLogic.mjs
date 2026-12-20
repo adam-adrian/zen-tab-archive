@@ -138,6 +138,9 @@ export function validWorkspaceSetting(setting) {
     return true;
   }
   if (setting.mode === "custom") {
+    if (typeof setting.archiveAfter !== "string") {
+      return false;
+    }
     const parsed = parseDuration(setting.archiveAfter);
     return typeof parsed === "number" && parsed >= MIN_ARCHIVE_AFTER_MS;
   }
@@ -158,7 +161,11 @@ export function validWorkspaceSettings(map) {
     return false;
   }
   return Object.entries(map).every(
-    ([key, val]) => typeof key === "string" && key.length > 0 && validWorkspaceSetting(val)
+    ([key, val]) =>
+      typeof key === "string" &&
+      key.length > 0 &&
+      val?.mode !== "default" &&
+      validWorkspaceSetting(val)
   );
 }
 

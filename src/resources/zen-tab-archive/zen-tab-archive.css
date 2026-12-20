@@ -86,7 +86,7 @@
   }
 }
 
-#zen-toast-container .zen-toast > button[id^="zen-tab-archive-toast-"] {
+#zen-toast-container .zen-toast > :is(button, toolbarbutton)[id^="zen-tab-archive-toast-"] {
   appearance: none;
   border: none;
   border-radius: var(--zen-border-radius-8);
@@ -95,13 +95,16 @@
   font: inherit;
   font-size: var(--zen-font-size-12);
   width: max-content;
+  padding: 4px var(--zen-space-8);
 
   &::before,
-  & .button-icon {
+  & .button-icon,
+  & .toolbarbutton-icon {
     display: none;
   }
 
-  & .button-text {
+  & .button-text,
+  & .toolbarbutton-text {
     display: flex;
     margin: 0;
   }
