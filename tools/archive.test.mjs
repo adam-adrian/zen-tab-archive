@@ -335,35 +335,13 @@ async function createStoreHarness(initialPrefs = {}) {
     },
   };
   const l10nSources = new Map();
-  let l10nRegisterCalls = 0;
-  let l10nUpdateCalls = 0;
-  const availableLocales = ["id", "en-US"];
-  const appLocalesAsBCP47 = ["id", "en-US"];
 
   globalThis.L10nRegistry = {
     getInstance: () => ({
       hasSource: name => l10nSources.has(name),
       registerSources(sources) {
-        l10nRegisterCalls++;
         for (const s of sources) {
           l10nSources.set(s.name, s);
-        }
-        // Simulate Gecko firing intl:app-locales-changed synchronously on source mutation.
-        for (const item of [...obsObservers]) {
-          if (item.topic === "intl:app-locales-changed") {
-            item.obs.observe(null, "intl:app-locales-changed", "");
-          }
-        }
-      },
-      updateSources(sources) {
-        l10nUpdateCalls++;
-        for (const s of sources) {
-          l10nSources.set(s.name, s);
-        }
-        for (const item of [...obsObservers]) {
-          if (item.topic === "intl:app-locales-changed") {
-            item.obs.observe(null, "intl:app-locales-changed", "");
-          }
         }
       },
     }),
@@ -379,14 +357,6 @@ async function createStoreHarness(initialPrefs = {}) {
     }
   };
   globalThis.Services = {
-    locale: {
-      get availableLocales() {
-        return availableLocales;
-      },
-      get appLocalesAsBCP47() {
-        return appLocalesAsBCP47;
-      },
-    },
     obs: {
       addObserver(obs, topic) {
         obsObservers.push({ obs, topic });
@@ -437,9 +407,6 @@ async function createStoreHarness(initialPrefs = {}) {
       topWindow = w;
     },
     l10nSources,
-    availableLocales,
-    appLocalesAsBCP47,
-    getL10nCounts: () => ({ register: l10nRegisterCalls, update: l10nUpdateCalls }),
     cleanup: () => fs.rm(tmpDir, { recursive: true, force: true }),
   };
 }
@@ -950,28 +917,16 @@ test("TabArchive enforces global master switch timer, forced sweep queueing, wor
     await new Promise(r => setTimeout(r, 10));
     assert.equal(calls, 3);
 
-    // L10nFileSource covers all available/active app locales with an indexed en-US fallback
-    // so non-en-US browser UIs (e.g. Indonesian "id") never fall back globally to English.
+    // L10nFileSource registers only real locales with an explicit file index so it
+    // composes cleanly with optional ResourceId fallback in browser.xhtml.
     const l10nSource = h.l10nSources.get("zen-tab-archive");
     assert.ok(l10nSource);
     assert.equal(l10nSource.metaSource, "app");
-    assert.ok(l10nSource.locales.includes("id"));
-    assert.ok(l10nSource.locales.includes("en-US"));
-    assert.ok(l10nSource.prePath.endsWith("/locales/en-US/"));
-    assert.deepEqual(l10nSource.index, [`${l10nSource.prePath}zen-tab-archive.ftl`]);
-    assert.equal(h.getL10nCounts().register, 1);
-    assert.equal(h.getL10nCounts().update, 0);
-
-    // Spurious intl:app-locales-changed with no new locales is a no-op
-    TabArchive.observe(null, "intl:app-locales-changed", "");
-    assert.equal(h.getL10nCounts().update, 0);
-
-    // Newly installed langpack triggers a single updateSources without looping
-    h.availableLocales.push("ja");
-    h.appLocalesAsBCP47.unshift("ja");
-    TabArchive.observe(null, "intl:app-locales-changed", "");
-    assert.equal(h.getL10nCounts().update, 1);
-    assert.ok(h.l10nSources.get("zen-tab-archive").locales.includes("ja"));
+    assert.deepEqual(l10nSource.locales, ["en-US"]);
+    assert.ok(l10nSource.prePath.endsWith("/locales/{locale}/"));
+    assert.deepEqual(l10nSource.index, [
+      `${l10nSource.prePath.replace("{locale}", "en-US")}zen-tab-archive.ftl`,
+    ]);
   } finally {
     await h.cleanup();
   }

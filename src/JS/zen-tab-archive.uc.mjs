@@ -1920,7 +1920,9 @@ function step(name, fn) {
 }
 
 async function init() {
-  document.l10n?.addResourceIds(["zen-tab-archive.ftl"]);
+  // Mark as optional so missing translations in non-en-US app locales fall back
+  // per-key to en-US without rejecting the browser's primary locale bundle.
+  document.l10n?.addResourceIds([{ path: "zen-tab-archive.ftl", optional: true }]);
   step("styles", loadStyles);
   step("activity tracking", trackTabActivity);
   step("library", setupLibrarySection);
