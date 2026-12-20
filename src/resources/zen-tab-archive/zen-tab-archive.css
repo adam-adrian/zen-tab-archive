@@ -205,9 +205,26 @@ menuitem[data-l10n-id="zen-tab-archive-library-clear-matching"] {
 
 /* --- URL Bar Archived Tab Suggestions ------------------------------------ */
 
+#urlbar-engine-one-off-item-archived {
+  list-style-image: url("chrome://browser/skin/zen-icons/save.svg");
+  -moz-context-properties: fill, fill-opacity;
+  fill: currentColor;
+  fill-opacity: var(--urlbar-icon-fill-opacity);
+}
+
 .urlbarView-row[dynamicType="zen-tab-archive"] > .urlbarView-row-inner {
   align-items: center;
   width: 100%;
+}
+
+.urlbarView-results[wrap] > .urlbarView-row[dynamicType="zen-tab-archive"] {
+  & > .urlbarView-row-inner {
+    flex-wrap: nowrap;
+  }
+
+  & .urlbarView-title-separator {
+    display: inline;
+  }
 }
 
 .zen-tab-archive-urlbar-content {
@@ -215,6 +232,7 @@ menuitem[data-l10n-id="zen-tab-archive-library-clear-matching"] {
   align-items: center;
   flex: 1 1 auto;
   min-width: 0;
+  margin-inline-end: var(--zen-space-8);
   overflow: hidden;
 
   & > .urlbarView-title {

@@ -16,6 +16,7 @@ import {
   URLBAR_MAX_SEARCH_MODE_RESULTS,
   byArchivedAtDesc,
   formatDurationShort,
+  isSafeIcon,
   matchArchivedEntriesForUrlbar,
   parseDuration,
   parseUrlbarArchiveQuery,
@@ -43,7 +44,6 @@ const L10N_SOURCE = "zen-tab-archive";
 const L10N_LOCALES = ["en-US"];
 const URLBAR_PROVIDER_NAME = "ZenTabArchiveUrlbarProvider";
 const URLBAR_DYNAMIC_TYPE = "zen-tab-archive";
-const SAFE_ICON_RE = /^(https?:|data:image\/|chrome:|page-icon:)/i;
 const RESOURCE_URL = new URL("./", import.meta.url).href;
 
 // Check inactive tabs periodically without waking the CPU unnecessarily.
@@ -215,26 +215,93 @@ class TabArchiveStore {
 
       // Hook UrlbarTokenizer so `@` dropdown & `@ar`/`@archive` autofill offer
       // `@archived` natively alongside @tabs, @bookmarks, @history, @actions, @spaces.
-      let unpatchTokenizer = () => {};
+      // Return a shallow Map copy so UrlbarTokenizer's internal cache is never mutated.
+      const cleanups = [unpatchShared];
+      let origGetKeywords = null;
       if (typeof UrlbarTokenizer?.getL10nRestrictKeywords === "function") {
-        const origGetKeywords = UrlbarTokenizer.getL10nRestrictKeywords.bind(UrlbarTokenizer);
+        origGetKeywords = UrlbarTokenizer.getL10nRestrictKeywords.bind(UrlbarTokenizer);
         UrlbarTokenizer.getL10nRestrictKeywords = async () => {
-          const map = await origGetKeywords();
-          if (map instanceof Map) {
-            if (store.shouldSuggestInUrlbar()) {
-              map.set(ARCHIVE_RESTRICT_TOKEN, [...ARCHIVE_SEARCH_MODE_KEYWORDS]);
-            } else {
-              map.delete(ARCHIVE_RESTRICT_TOKEN);
+          const base = await origGetKeywords();
+          if (!(base instanceof Map)) {
+            return base;
+          }
+          const copy = new Map(base);
+          if (store.shouldSuggestInUrlbar()) {
+            copy.set(ARCHIVE_RESTRICT_TOKEN, [...ARCHIVE_SEARCH_MODE_KEYWORDS]);
+          } else {
+            copy.delete(ARCHIVE_RESTRICT_TOKEN);
+          }
+          return copy;
+        };
+        cleanups.push(() => {
+          UrlbarTokenizer.getL10nRestrictKeywords = origGetKeywords;
+        });
+      }
+
+      // Suppress `@Archived` in private windows where Zen Tab Archive is inactive.
+      const restrictProvider = manager.getProvider?.("UrlbarProviderRestrictKeywords");
+      if (typeof restrictProvider?.startQuery === "function") {
+        const origStartQuery = restrictProvider.startQuery;
+        restrictProvider.startQuery = function (queryContext, addCallback, controller) {
+          if (!queryContext?.isPrivate) {
+            return origStartQuery.call(this, queryContext, addCallback, controller);
+          }
+          const filteredAdd = (prov, result) => {
+            if (result?.payload?.keyword === ARCHIVE_RESTRICT_TOKEN) {
+              return;
+            }
+            addCallback(prov, result);
+          };
+          return origStartQuery.call(this, queryContext, filteredAdd, controller);
+        };
+        cleanups.push(() => {
+          restrictProvider.startQuery = origStartQuery;
+        });
+      }
+
+      const autofillProvider = manager.getProvider?.("UrlbarProviderRestrictKeywordsAutofill");
+      if (typeof autofillProvider?.isActive === "function") {
+        const origIsActive = autofillProvider.isActive;
+        const origStartQuery = autofillProvider.startQuery;
+        autofillProvider.isActive = async function (queryContext) {
+          if (
+            queryContext?.isPrivate &&
+            origGetKeywords &&
+            typeof queryContext.searchString === "string"
+          ) {
+            const trimmed = queryContext.searchString.trim().toLowerCase();
+            const base = await origGetKeywords();
+            const matchesBase =
+              base instanceof Map &&
+              [...base.values()]
+                .flat()
+                .some(kw => `@${String(kw).toLowerCase()}`.startsWith(trimmed));
+            if (!matchesBase) {
+              return false;
             }
           }
-          return map;
+          return origIsActive.call(this, queryContext);
         };
-        unpatchTokenizer = () => {
-          UrlbarTokenizer.getL10nRestrictKeywords = origGetKeywords;
-          origGetKeywords()
-            .then(map => map?.delete?.(ARCHIVE_RESTRICT_TOKEN))
-            .catch(() => {});
-        };
+        if (typeof origStartQuery === "function") {
+          autofillProvider.startQuery = function (queryContext, addCallback, controller) {
+            if (!queryContext?.isPrivate) {
+              return origStartQuery.call(this, queryContext, addCallback, controller);
+            }
+            const filteredAdd = (prov, result) => {
+              if (result?.payload?.keyword === ARCHIVE_RESTRICT_TOKEN) {
+                return;
+              }
+              addCallback(prov, result);
+            };
+            return origStartQuery.call(this, queryContext, filteredAdd, controller);
+          };
+        }
+        cleanups.push(() => {
+          autofillProvider.isActive = origIsActive;
+          if (typeof origStartQuery === "function") {
+            autofillProvider.startQuery = origStartQuery;
+          }
+        });
       }
 
       class ZenTabArchiveUrlbarProvider extends UrlbarProvider {
@@ -262,7 +329,7 @@ class TabArchiveStore {
             );
             return true;
           }
-          if (queryContext.searchMode) {
+          if (queryContext.searchMode || queryContext.restrictSource) {
             return false;
           }
           return Boolean(parseUrlbarArchiveQuery(queryContext.searchString));
@@ -307,13 +374,11 @@ class TabArchiveStore {
               entry.url ||
               ""
             ).slice(0, maxLen);
-            const icon =
-              entry.icon && SAFE_ICON_RE.test(entry.icon)
-                ? entry.icon
-                : UrlbarShared.getIconForUrl?.(entry.url) ||
-                  "chrome://global/skin/icons/defaultFavicon.svg";
-            const age = formatDurationShort(Math.max(0, now - entry.archivedAt));
-            const badgeText = age ? `Archived · ${age}` : "Archived";
+            const icon = isSafeIcon(entry.icon)
+              ? entry.icon
+              : UrlbarShared.getIconForUrl?.(entry.url) ||
+                "chrome://global/skin/icons/defaultFavicon.svg";
+            const badgeAge = formatDurationShort(Math.max(0, now - entry.archivedAt)) || "";
 
             const titleHighlights = highlightTokens.length
               ? UrlbarShared.getTokenMatches?.(
@@ -332,13 +397,20 @@ class TabArchiveStore {
 
             // Local search modes drop `heuristic: true` results in UrlbarProvidersManager
             // unless they are autofill or ZEN_ACTIONS, so keep all entries non-heuristic.
+            // Use OTHER_LOCAL for explicit `arc ` queries so disabling suggest.openpage
+            // doesn't block them.
+            const source = inSearchMode
+              ? ARCHIVE_RESULT_SOURCE
+              : isPrefixed
+                ? (UrlbarShared.RESULT_SOURCE.OTHER_LOCAL ?? UrlbarShared.RESULT_SOURCE.TABS)
+                : UrlbarShared.RESULT_SOURCE.TABS;
             const suggestedIndex = inSearchMode ? index : (isPrefixed ? 1 : 2) + index;
 
             addCallback(
               this,
               new UrlbarResult({
                 type: UrlbarShared.RESULT_TYPE.DYNAMIC,
-                source: inSearchMode ? ARCHIVE_RESULT_SOURCE : UrlbarShared.RESULT_SOURCE.TABS,
+                source,
                 heuristic: false,
                 suggestedIndex,
                 payload: {
@@ -348,7 +420,7 @@ class TabArchiveStore {
                   title,
                   displayUrl,
                   icon,
-                  badgeText,
+                  badgeAge,
                   titleHighlights,
                   urlHighlights,
                 },
@@ -413,7 +485,7 @@ class TabArchiveStore {
         }
 
         getViewUpdate(result) {
-          const { title, displayUrl, icon, badgeText, titleHighlights, urlHighlights } =
+          const { title, displayUrl, icon, badgeAge, titleHighlights, urlHighlights } =
             result.payload;
           const hideUrl = !displayUrl || displayUrl === title;
           return {
@@ -440,7 +512,9 @@ class TabArchiveStore {
               },
             },
             badgeText: {
-              textContent: badgeText,
+              l10n: badgeAge
+                ? { id: "zen-tab-archive-urlbar-badge-age", args: { age: badgeAge } }
+                : { id: "zen-tab-archive-urlbar-badge" },
             },
           };
         }
@@ -454,16 +528,21 @@ class TabArchiveStore {
             details?.element?.documentGlobal ??
             controller?.browserWindow ??
             lazy.BrowserWindowTracker.getTopWindow({ private: false });
-          win?.gBrowser?.selectedBrowser?.focus?.();
-          store
-            .restore([archiveId], { window: win, select: true })
-            .catch(e => console.error("Zen Tab Archive: urlbar restore failed", e));
+          const where = details?.event ? controller?.whereToOpen?.(details.event) : "current";
+          const background = where === "tabshifted";
+          if (!background) {
+            win?.gBrowser?.selectedBrowser?.focus?.();
+          }
+          store.restore([archiveId], { window: win, select: !background }).catch(e => {
+            console.error("Zen Tab Archive: urlbar restore failed", e);
+            win?.gZenTabArchive?.showRestoreFailedToast?.();
+          });
         }
       }
 
       const provider = new ZenTabArchiveUrlbarProvider();
       manager.registerProvider(provider);
-      this.#urlbarProvider = { manager, provider, unpatchShared, unpatchTokenizer };
+      this.#urlbarProvider = { manager, provider, cleanups };
     } catch (e) {
       console.warn("Zen Tab Archive: URL bar suggestions unavailable in this build", e);
     }
@@ -475,8 +554,11 @@ class TabArchiveStore {
     }
     try {
       this.#urlbarProvider.manager?.unregisterProvider?.(this.#urlbarProvider.provider);
-      this.#urlbarProvider.unpatchTokenizer?.();
-      this.#urlbarProvider.unpatchShared?.();
+      for (const cleanup of [...(this.#urlbarProvider.cleanups ?? [])].reverse()) {
+        try {
+          cleanup();
+        } catch {}
+      }
     } catch {}
     this.#urlbarProvider = null;
   }

@@ -21,14 +21,17 @@ const BASE_RES = import.meta.url.startsWith("chrome://sine/")
 
 const { TabArchive } = ChromeUtils.importESModule(`${BASE_RES}TabArchive.sys.mjs`);
 const {
+  ARCHIVE_RESTRICT_TOKEN,
   ARCHIVE_RESULT_SOURCE,
   MIN_ARCHIVE_AFTER_MS,
   WORKSPACE_DURATION_PRESETS,
   computeAutoArchiveRemainingMs,
   formatDurationShort,
   isBlankOrInternalUrl,
+  isSafeIcon,
   parseDuration,
   patchUrlbarShared,
+  safeIconUrl,
   selectAutoArchiveCandidates,
 } = ChromeUtils.importESModule(`${BASE_RES}ArchiveLogic.mjs`);
 
@@ -134,46 +137,6 @@ function hostOf(url) {
   } catch {
     return url;
   }
-}
-
-const SAFE_DATA_ICON =
-  /^data:image\/(?:png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon|bmp|avif);base64,[A-Za-z0-9+/=]+$/;
-const SAFE_CHROME_ICON = /^chrome:\/\/(?:browser|global|branding|mozapps)\/[^\s"'<>]+$/;
-
-function urlScheme(url) {
-  if (typeof url !== "string") {
-    return "";
-  }
-  try {
-    return Services.io.newURI(url).scheme;
-  } catch {
-    return "";
-  }
-}
-
-function isHttpUrl(url) {
-  const scheme = urlScheme(url);
-  return scheme === "http" || scheme === "https";
-}
-
-function isSafeIcon(url) {
-  if (typeof url !== "string" || !url || url.length >= 100_000) {
-    return false;
-  }
-  if (SAFE_DATA_ICON.test(url)) {
-    return true;
-  }
-  if (SAFE_CHROME_ICON.test(url) && !url.includes("..")) {
-    return true;
-  }
-  return url.startsWith("page-icon:") && isHttpUrl(url.slice("page-icon:".length));
-}
-
-function safeIconUrl(icon, pageUrl) {
-  if (isSafeIcon(icon)) {
-    return icon;
-  }
-  return isHttpUrl(pageUrl) ? `page-icon:${pageUrl}` : `${ZEN_ICONS}selectable/globe.svg`;
 }
 
 const SAFE_ABOUT_PAGES = new Set([
@@ -1924,21 +1887,89 @@ function step(name, fn) {
 async function setupUrlbarSearchMode() {
   try {
     const { UrlbarShared } = await import("chrome://browser/content/urlbar/UrlbarShared.mjs");
-    const unpatch = patchUrlbarShared(UrlbarShared, () => TabArchive.shouldSuggestInUrlbar());
-    const onSearchModeChanged = () => {
-      if (window.gURLBar?.searchMode?.source === ARCHIVE_RESULT_SOURCE && window.gURLBar.inputField) {
-        document.l10n.setAttributes(
-          window.gURLBar.inputField,
-          "zen-tab-archive-urlbar-placeholder"
-        );
+    const cleanups = [patchUrlbarShared(UrlbarShared, () => TabArchive.shouldSuggestInUrlbar())];
+    const urlbar = window.gURLBar;
+
+    const patchOneOffButton = () => {
+      const btn = document.getElementById("urlbar-engine-one-off-item-archived");
+      if (btn) {
+        document.l10n.setAttributes(btn, "zen-tab-archive-one-off", {
+          restrict: ARCHIVE_RESTRICT_TOKEN,
+        });
       }
     };
-    window.gURLBar?.addEventListener("searchmodechanged", onSearchModeChanged);
+
+    const oneOffs = urlbar?.view?.oneOffSearchButtons;
+    if (typeof oneOffs?._rebuildEngineList === "function") {
+      const origRebuild = oneOffs._rebuildEngineList;
+      oneOffs._rebuildEngineList = async function (...args) {
+        const res = await origRebuild.apply(this, args);
+        patchOneOffButton();
+        return res;
+      };
+      cleanups.push(() => {
+        oneOffs._rebuildEngineList = origRebuild;
+      });
+    }
+    patchOneOffButton();
+
+    const view = urlbar?.view;
+    if (typeof view?.on_SelectedOneOffButtonChanged === "function") {
+      const origOneOffChanged = view.on_SelectedOneOffButtonChanged;
+      view.on_SelectedOneOffButtonChanged = function (...args) {
+        const res = origOneOffChanged.apply(this, args);
+        if (this.oneOffSearchButtons?.selectedButton?.source === ARCHIVE_RESULT_SOURCE) {
+          const action = this.selectedElement
+            ?.closest?.(".urlbarView-row")
+            ?.querySelector?.(".urlbarView-action");
+          if (action) {
+            document.l10n.setAttributes(action, "zen-tab-archive-urlbar-action-search");
+          }
+        }
+        return res;
+      };
+      cleanups.push(() => {
+        view.on_SelectedOneOffButtonChanged = origOneOffChanged;
+      });
+    }
+
+    const onSearchModeChanged = () => {
+      if (urlbar?.searchMode?.source !== ARCHIVE_RESULT_SOURCE) {
+        return;
+      }
+      // Overwrites the unset `messageIDs["archived"]` placeholder synchronously
+      // in the same turn as UrlbarInputBase._updateSearchModeUI.
+      if (urlbar.inputField) {
+        document.l10n.setAttributes(urlbar.inputField, "zen-tab-archive-urlbar-placeholder");
+      }
+      const switcherTitle = urlbar.querySelector?.(".searchmode-switcher-title");
+      if (switcherTitle) {
+        document.l10n.setAttributes(switcherTitle, "urlbar-search-mode-archived");
+      }
+    };
+    urlbar?.addEventListener("searchmodechanged", onSearchModeChanged);
+    cleanups.push(() => urlbar?.removeEventListener("searchmodechanged", onSearchModeChanged));
+
+    const switcherPopup = document.getElementById("searchmode-switcher-popup");
+    if (switcherPopup) {
+      const onSwitcherPopup = () => {
+        const item = switcherPopup.querySelector(".search-button-archived");
+        if (item) {
+          document.l10n.setAttributes(item, "urlbar-search-mode-archived");
+        }
+      };
+      switcherPopup.addEventListener("popupshowing", onSwitcherPopup);
+      cleanups.push(() => switcherPopup.removeEventListener("popupshowing", onSwitcherPopup));
+    }
+
     window.addEventListener(
       "unload",
       () => {
-        window.gURLBar?.removeEventListener("searchmodechanged", onSearchModeChanged);
-        unpatch();
+        for (const cleanup of [...cleanups].reverse()) {
+          try {
+            cleanup();
+          } catch {}
+        }
       },
       { once: true }
     );
@@ -1993,6 +2024,7 @@ if (!isPrivate) {
     archiveAllUnpinnedInSpace,
     showArchivedTabs,
     openArchivedForSpace,
+    showRestoreFailedToast: () => toast("zen-tab-archive-toast-restore-failed", { timeout: 4000 }),
     sweepNow: (opts = { force: true }) => TabArchive.runAutoArchiveSweep(opts),
     store: TabArchive,
   };

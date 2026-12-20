@@ -15,6 +15,8 @@ import {
   computeAutoArchiveRemainingMs,
   formatDurationShort,
   isBlankOrInternalUrl,
+  isHttpUrl,
+  isSafeIcon,
   isTabEligibleForAutoArchive,
   matchArchivedEntriesForUrlbar,
   parseDuration,
@@ -23,6 +25,7 @@ import {
   pruneEntries,
   resolveDurationMs,
   resolveSpaceThresholdMs,
+  safeIconUrl,
   selectAutoArchiveCandidates,
   validEntry,
   validWorkspaceSetting,
@@ -1093,6 +1096,27 @@ test("parseUrlbarArchiveQuery and matchArchivedEntriesForUrlbar enforce prefixes
     }).entries,
     []
   );
+
+  // Strict icon sanitization shared across Library and URL bar
+  assert.equal(isHttpUrl("https://example.com/a"), true);
+  assert.equal(isHttpUrl("javascript:alert(1)"), false);
+  assert.equal(isSafeIcon("data:image/png;base64,AAAA"), true);
+  assert.equal(isSafeIcon("chrome://browser/skin/zen-icons/save.svg"), true);
+  assert.equal(isSafeIcon("page-icon:https://example.com/"), true);
+  assert.equal(isSafeIcon("https://evil.example/tracker.png"), false);
+  assert.equal(isSafeIcon("http://evil.example/tracker.png"), false);
+  assert.equal(isSafeIcon("data:image/svg+xml;base64,PHN2Zz4="), false);
+  assert.equal(isSafeIcon("chrome://browser/skin/../secret.svg"), false);
+  assert.equal(isSafeIcon("page-icon:javascript:alert(1)"), false);
+  assert.equal(isSafeIcon(`data:image/png;base64,${"A".repeat(100_000)}`), false);
+  assert.equal(
+    safeIconUrl("https://evil.example/icon.png", "https://docs.zen-browser.app/"),
+    "page-icon:https://docs.zen-browser.app/"
+  );
+  assert.equal(
+    safeIconUrl("data:image/svg+xml;base64,PHN2Zz4=", "about:config"),
+    "chrome://browser/skin/zen-icons/selectable/globe.svg"
+  );
 });
 
 test("TabArchive registers native @archived Search Mode and UrlbarProvider, restores on engagement, and cleans up on quit", async () => {
@@ -1112,7 +1136,7 @@ test("TabArchive registers native @archived Search Mode and UrlbarProvider, rest
   const MockUrlbarShared = {
     PROVIDER_TYPE: { PROFILE: 2 },
     RESULT_TYPE: { DYNAMIC: 8 },
-    RESULT_SOURCE: Object.freeze({ TABS: 4 }),
+    RESULT_SOURCE: Object.freeze({ TABS: 4, OTHER_LOCAL: 7 }),
     HIGHLIGHT: { TYPED: 1 },
     MAX_TEXT_LENGTH: 255,
     _resultSourceNamesBySource: null,
@@ -1134,12 +1158,44 @@ test("TabArchive registers native @archived Search Mode and UrlbarProvider, rest
       return idx >= 0 ? [[idx, tokens[0].lowerCaseValue.length]] : [];
     },
   };
-  const tokenizerMap = new Map([["%", ["Tabs"]]]);
+  const tokenizerMap = new Map([
+    ["%", ["Tabs"]],
+    [">", ["Actions"]],
+  ]);
   const MockUrlbarTokenizer = {
     async getL10nRestrictKeywords() {
       return tokenizerMap;
     },
   };
+  const mockRestrictProvider = {
+    name: "UrlbarProviderRestrictKeywords",
+    async startQuery(_ctx, addCallback) {
+      const map = await MockUrlbarTokenizer.getL10nRestrictKeywords();
+      for (const [token, kws] of map.entries()) {
+        addCallback(this, { payload: { keyword: token, l10nRestrictKeywords: kws } });
+      }
+    },
+  };
+  const mockAutofillProvider = {
+    name: "UrlbarProviderRestrictKeywordsAutofill",
+    async isActive(ctx) {
+      const map = await MockUrlbarTokenizer.getL10nRestrictKeywords();
+      const trimmed = ctx.searchString.trim().toLowerCase();
+      return [...map.values()].flat().some(k => `@${k.toLowerCase()}`.startsWith(trimmed));
+    },
+    async startQuery(ctx, addCallback) {
+      const map = await MockUrlbarTokenizer.getL10nRestrictKeywords();
+      const trimmed = ctx.searchString.trim().toLowerCase();
+      for (const [token, kws] of map.entries()) {
+        if (kws.some(k => `@${k.toLowerCase()}`.startsWith(trimmed))) {
+          addCallback(this, { payload: { keyword: token } });
+          return;
+        }
+      }
+    },
+  };
+  registered.set(mockRestrictProvider.name, mockRestrictProvider);
+  registered.set(mockAutofillProvider.name, mockAutofillProvider);
   const mockManager = {
     getProvider: name => registered.get(name),
     registerProvider(p) {
@@ -1192,6 +1248,32 @@ test("TabArchive registers native @archived Search Mode and UrlbarProvider, rest
       );
       const kwMap = await MockUrlbarTokenizer.getL10nRestrictKeywords();
       assert.deepEqual(kwMap.get(ARCHIVE_RESTRICT_TOKEN), ["Archived"]);
+      // Must NOT mutate UrlbarTokenizer's underlying cached Map
+      assert.equal(tokenizerMap.has(ARCHIVE_RESTRICT_TOKEN), false);
+
+      // Private windows suppress `@Archived` in restrict dropdown & `@ar` autofill,
+      // while preserving built-in `@a` (`@Actions`)
+      const normalRestrict = [];
+      await mockRestrictProvider.startQuery({ isPrivate: false }, (_p, r) => normalRestrict.push(r));
+      assert.ok(normalRestrict.some(r => r.payload.keyword === ARCHIVE_RESTRICT_TOKEN));
+
+      const privateRestrict = [];
+      await mockRestrictProvider.startQuery({ isPrivate: true }, (_p, r) => privateRestrict.push(r));
+      assert.ok(!privateRestrict.some(r => r.payload.keyword === ARCHIVE_RESTRICT_TOKEN));
+      assert.ok(privateRestrict.some(r => r.payload.keyword === "%"));
+
+      assert.equal(
+        await mockAutofillProvider.isActive({ isPrivate: true, searchString: "@ar" }),
+        false
+      );
+      assert.equal(
+        await mockAutofillProvider.isActive({ isPrivate: true, searchString: "@a" }),
+        true
+      );
+      assert.equal(
+        await mockAutofillProvider.isActive({ isPrivate: false, searchString: "@ar" }),
+        true
+      );
 
       // Window-realm patchUrlbarShared + unpatch sanity check
       const windowShared = {
@@ -1230,6 +1312,10 @@ test("TabArchive registers native @archived Search Mode and UrlbarProvider, rest
         await provider.isActive({ isPrivate: false, searchMode: { source: 1 }, searchString: "zen" }),
         false
       );
+      assert.equal(
+        await provider.isActive({ isPrivate: false, restrictSource: 1, searchString: "* zen" }),
+        false
+      );
       h.prefs.set("zen.tab-archive.urlbar-suggestions", false);
       assert.equal(
         await provider.isActive({
@@ -1246,13 +1332,30 @@ test("TabArchive registers native @archived Search Mode and UrlbarProvider, rest
 
       // Populate entries across two Spaces
       const restoredCalls = [];
+      let focusCalls = 0;
+      let restoreFailedToasts = 0;
+      let shouldFailRestore = false;
       const win = {
         closed: false,
         gZenWorkspaces: { activeWorkspace: "ws-1" },
-        gBrowser: { selectedBrowser: { focus() {} } },
+        gBrowser: {
+          selectedBrowser: {
+            focus() {
+              focusCalls++;
+            },
+          },
+        },
+        gZenTabArchive: {
+          showRestoreFailedToast() {
+            restoreFailedToasts++;
+          },
+        },
       };
       TabArchive.registerWindow(win, {
         async restoreEntries(entries, opts) {
+          if (shouldFailRestore) {
+            throw new Error("boom");
+          }
           restoredCalls.push({ ids: entries.map(e => e.id), opts });
           return entries;
         },
@@ -1262,7 +1365,13 @@ test("TabArchive registers native @archived Search Mode and UrlbarProvider, rest
           workspaceId: "ws-1",
           title: "Zen Docs",
           url: "https://docs.zen-browser.app/",
-          icon: "javascript:alert(1)",
+          icon: "https://evil.example/tracker.png",
+        }),
+        makeEntry("in-ws1-svg", {
+          workspaceId: "ws-1",
+          title: "Zen Guide",
+          url: "https://docs.zen-browser.app/guide",
+          icon: "data:image/svg+xml;base64,PHN2Zz4=",
         }),
         makeEntry("in-ws2", {
           workspaceId: "ws-2",
@@ -1288,30 +1397,83 @@ test("TabArchive registers native @archived Search Mode and UrlbarProvider, rest
         (_prov, result) => emitted.push(result),
         { browserWindow: win }
       );
-      assert.equal(emitted.length, 1);
+      assert.equal(emitted.length, 2);
       assert.equal(emitted[0].source, ARCHIVE_RESULT_SOURCE);
       assert.equal(emitted[0].heuristic, false);
       assert.equal(emitted[0].suggestedIndex, 0);
       assert.equal(emitted[0].payload.archiveId, "in-ws1");
+      // Remote http(s) and SVG icons are rejected and fall back to page-icon:
       assert.equal(emitted[0].payload.icon, "page-icon:https://docs.zen-browser.app/");
+      assert.equal(emitted[1].payload.icon, "page-icon:https://docs.zen-browser.app/guide");
       assert.deepEqual(emitted[0].payload.titleHighlights, [[0, 3]]);
+
+      // Explicit `arc ` prefix uses OTHER_LOCAL so disabling suggest.openpage does not suppress it
+      const arcEmitted = [];
+      await provider.startQuery(
+        { isPrivate: false, canceled: false, searchString: "arc zen" },
+        (_prov, result) => arcEmitted.push(result),
+        { browserWindow: win }
+      );
+      assert.equal(arcEmitted.length, 2);
+      assert.equal(arcEmitted[0].source, MockUrlbarShared.RESULT_SOURCE.OTHER_LOCAL);
 
       const template = provider.getViewTemplate();
       assert.equal(template.attributes.selectable, true);
       const update = provider.getViewUpdate(emitted[0]);
       assert.equal(update.title.textContent, "Zen Docs");
       assert.equal(update.url.attributes.hidden, false);
+      assert.ok(
+        update.badgeText.l10n.id === "zen-tab-archive-urlbar-badge" ||
+          update.badgeText.l10n.id === "zen-tab-archive-urlbar-badge-age"
+      );
 
-      // Engagement restores the archived entry in the window
-      provider.onEngagement({}, { browserWindow: win }, {
-        result: emitted[0],
-        element: { documentGlobal: win },
-      });
+      // Middle-click / Ctrl-click (`tabshifted`) restores in background without stealing focus
+      provider.onEngagement(
+        {},
+        { browserWindow: win, whereToOpen: () => "tabshifted" },
+        {
+          event: { button: 1 },
+          result: emitted[1],
+          element: { documentGlobal: win },
+        }
+      );
       await new Promise(r => setTimeout(r, 20));
       assert.equal(restoredCalls.length, 1);
-      assert.deepEqual(restoredCalls[0].ids, ["in-ws1"]);
-      assert.equal(restoredCalls[0].opts.select, true);
+      assert.deepEqual(restoredCalls[0].ids, ["in-ws1-svg"]);
+      assert.equal(restoredCalls[0].opts.select, false);
+      assert.equal(focusCalls, 0);
+
+      // Normal click/Enter focuses browser and restores in foreground
+      provider.onEngagement(
+        {},
+        { browserWindow: win, whereToOpen: () => "current" },
+        {
+          event: { button: 0 },
+          result: emitted[0],
+          element: { documentGlobal: win },
+        }
+      );
+      await new Promise(r => setTimeout(r, 20));
+      assert.equal(restoredCalls.length, 2);
+      assert.deepEqual(restoredCalls[1].ids, ["in-ws1"]);
+      assert.equal(restoredCalls[1].opts.select, true);
+      assert.equal(focusCalls, 1);
       assert.equal(TabArchive.get("in-ws1"), null);
+
+      // Restore failure surfaces restore-failed toast
+      await TabArchive.add([makeEntry("will-fail", { workspaceId: "ws-1" })]);
+      shouldFailRestore = true;
+      provider.onEngagement(
+        {},
+        { browserWindow: win, whereToOpen: () => "current" },
+        {
+          event: { button: 0 },
+          result: { payload: { archiveId: "will-fail" } },
+          element: { documentGlobal: win },
+        }
+      );
+      await new Promise(r => setTimeout(r, 20));
+      assert.equal(restoreFailedToasts, 1);
 
       // quit-application-granted unregisters provider and restores UrlbarShared + UrlbarTokenizer
       TabArchive.observe(null, "quit-application-granted", "");

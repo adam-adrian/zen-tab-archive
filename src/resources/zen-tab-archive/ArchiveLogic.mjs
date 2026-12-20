@@ -31,6 +31,63 @@ export const WORKSPACE_DURATION_PRESETS = Object.freeze([
 
 const DURATION_RE = /^(\d+(?:\.\d+)?)\s*([mhdw])$/i;
 const BLANK_URLS = new Set(["", "about:blank", "about:newtab", "about:home"]);
+const SAFE_DATA_ICON_RE =
+  /^data:image\/(?:png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon|bmp|avif);base64,[A-Za-z0-9+/=]+$/;
+const SAFE_CHROME_ICON_RE = /^chrome:\/\/(?:browser|global|branding|mozapps)\/[^\s"'<>]+$/;
+const MAX_ICON_URL_LENGTH = 100_000;
+
+/** Returns true if `url` is a valid http:// or https:// URL. */
+export function isHttpUrl(url) {
+  if (typeof url !== "string" || !url) {
+    return false;
+  }
+  try {
+    const scheme = new URL(url).protocol;
+    return scheme === "http:" || scheme === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates that a tab favicon URL is safe to render in chrome UI (Library / URL bar)
+ * without triggering remote network fetches, SVG scripts, or path traversal.
+ *
+ * @param {unknown} url
+ * @returns {boolean}
+ */
+export function isSafeIcon(url) {
+  if (typeof url !== "string" || !url || url.length >= MAX_ICON_URL_LENGTH) {
+    return false;
+  }
+  if (SAFE_DATA_ICON_RE.test(url)) {
+    return true;
+  }
+  if (SAFE_CHROME_ICON_RE.test(url) && !url.includes("..")) {
+    return true;
+  }
+  return url.startsWith("page-icon:") && isHttpUrl(url.slice("page-icon:".length));
+}
+
+/**
+ * Returns a safe icon URL for an archived tab entry, falling back to Firefox's
+ * cached `page-icon:` protocol for http(s) pages or a built-in fallback icon.
+ *
+ * @param {unknown} icon
+ * @param {unknown} pageUrl
+ * @param {string} [fallbackIcon]
+ * @returns {string}
+ */
+export function safeIconUrl(
+  icon,
+  pageUrl,
+  fallbackIcon = "chrome://browser/skin/zen-icons/selectable/globe.svg"
+) {
+  if (isSafeIcon(icon)) {
+    return icon;
+  }
+  return isHttpUrl(pageUrl) ? `page-icon:${pageUrl}` : fallbackIcon;
+}
 
 /**
  * Parses a human duration string such as "12h", "30m", "7d", "2w", or "never".
@@ -502,7 +559,10 @@ export function patchUrlbarShared(UrlbarShared, isEnabled) {
           icon: "chrome://browser/skin/zen-icons/save.svg",
           pref: "shortcuts.tabs",
           telemetryLabel: "archived",
-          uiLabel: "urlbar-search-mode-archived",
+          // SearchModeSwitcher.#getSearchModeLabel only queries browser/browser.ftl,
+          // so use a guaranteed built-in key as a crash-proof fallback; Zen's pill
+          // uses `urlbar-search-mode-${sourceName}` (`urlbar-search-mode-archived`).
+          uiLabel: "urlbar-searchmode-tabs4",
         },
       ];
     },
