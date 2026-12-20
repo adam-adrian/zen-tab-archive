@@ -6,13 +6,20 @@
   "readme": "https://raw.githubusercontent.com/adam-adrian/zen-tab-archive/main/README.md",
   "author": "adam-adrian",
   "version": "0.1.0",
-  "tags": ["tabs", "archive", "productivity", "library"],
+  "tags": [
+    "tabs",
+    "archive",
+    "productivity",
+    "library"
+  ],
   "preferences": "preferences.json",
   "createdAt": "2026-12-20",
-  "updatedAt": "2026-12-20",
+  "updatedAt": "2026-12-20T07:19:12Z",
   "scripts": {
     "src/JS/zen-tab-archive.uc.mjs": {
-      "include": ["chrome://browser/content/browser.xhtml"]
+      "include": [
+        "chrome://browser/content/browser.xhtml"
+      ]
     }
   }
 }
