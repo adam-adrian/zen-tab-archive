@@ -55,10 +55,12 @@ class TabArchiveStore {
   #startupDone = false;
   #shuttingDown = false;
   #sweepPromise = null;
+  #registeredL10nLocales = new Set();
 
   constructor() {
     this.#registerL10n();
     this.#registerShutdownBlocker();
+    Services.obs.addObserver(this, "intl:app-locales-changed");
     Services.obs.addObserver(this, "wake_notification");
     Services.obs.addObserver(this, "quit-application-granted");
     Services.prefs.addObserver(PREF_BRANCH, this);
@@ -135,15 +137,40 @@ class TabArchiveStore {
 
   // --- Localization ----------------------------------------------------------
 
+  #l10nLocales() {
+    const locales = new Set(L10N_LOCALES);
+    for (const list of [Services.locale?.availableLocales, Services.locale?.appLocalesAsBCP47]) {
+      if (Array.isArray(list)) {
+        for (const loc of list) {
+          if (typeof loc === "string" && loc) {
+            locales.add(loc);
+          }
+        }
+      }
+    }
+    return [...locales];
+  }
+
   #registerL10n() {
     try {
       const registry = L10nRegistry.getInstance();
-      if (registry.hasSource(L10N_SOURCE)) {
+      const locales = this.#l10nLocales();
+      const alreadyRegistered = registry.hasSource(L10N_SOURCE);
+      if (alreadyRegistered && locales.every(loc => this.#registeredL10nLocales.has(loc))) {
         return;
       }
-      registry.registerSources([
-        new L10nFileSource(L10N_SOURCE, "app", L10N_LOCALES, `${RESOURCE_URL}locales/{locale}/`),
+      const prePath = `${RESOURCE_URL}locales/en-US/`;
+      const source = new L10nFileSource(L10N_SOURCE, "app", locales, prePath, {}, [
+        `${prePath}zen-tab-archive.ftl`,
       ]);
+      // Record before mutating the registry so any synchronous intl:app-locales-changed
+      // notification cannot re-enter and loop.
+      this.#registeredL10nLocales = new Set(locales);
+      if (alreadyRegistered) {
+        registry.updateSources([source]);
+      } else {
+        registry.registerSources([source]);
+      }
     } catch (e) {
       console.error("Zen Tab Archive: could not register strings", e);
     }
@@ -590,6 +617,12 @@ class TabArchiveStore {
       }
       return;
     }
+    if (topic === "intl:app-locales-changed") {
+      if (!this.#shuttingDown) {
+        this.#registerL10n();
+      }
+      return;
+    }
     if (topic === "wake_notification") {
       if (this.#startupDone) {
         this.#flushDirty().catch(console.error);
@@ -602,6 +635,7 @@ class TabArchiveStore {
       this.#shuttingDown = true;
       this.#sweepTimer.cancel();
       this.#startupTimer.cancel();
+      Services.obs.removeObserver(this, "intl:app-locales-changed");
       Services.obs.removeObserver(this, "wake_notification");
       Services.obs.removeObserver(this, "quit-application-granted");
       Services.prefs.removeObserver(PREF_BRANCH, this);
