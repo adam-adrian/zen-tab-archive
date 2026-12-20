@@ -114,3 +114,73 @@
     background: color-mix(in srgb, currentColor 28%, transparent);
   }
 }
+
+/* --- Tab Context Menu Countdown Badge ------------------------------------ */
+
+menuitem:is(#zen-tab-archive-context, [data-l10n-id="zen-tab-archive-context-menu"])[badge]::after {
+  background-image: url("chrome://browser/skin/zen-icons/selectable/time.svg");
+  background-repeat: no-repeat;
+  background-position: calc(var(--space-small) - 2px) center;
+  background-size: 12px 12px;
+  padding-inline-start: calc(var(--space-small) + var(--space-xsmall) + 10px);
+  -moz-context-properties: fill, fill-opacity;
+  fill: currentColor;
+  font-variant-numeric: tabular-nums;
+}
+
+menuitem:is(#zen-tab-archive-context, [data-l10n-id="zen-tab-archive-context-menu"])[badge]:-moz-locale-dir(rtl)::after {
+  background-position: right calc(var(--space-small) - 2px) center;
+}
+
+/* --- Context Menu Icons (CMI) Integration -------------------------------- */
+
+#zen-tab-archive-context,
+menuitem[data-l10n-id="zen-tab-archive-context-menu"],
+#zen-tab-archive-workspace-menu,
+#zen-tab-archive-file-item,
+#zen-tab-archive-history-menu,
+menuitem[data-l10n-id="zen-tab-archive-workspace-archive-all"] {
+  --menu-image: url("chrome://browser/skin/zen-icons/save.svg");
+}
+
+menuitem[data-l10n-id="zen-tab-archive-workspace-sweep"],
+menuitem[data-l10n-id="zen-tab-archive-library-sweep-now"] {
+  --menu-image: url("chrome://browser/skin/zen-icons/history.svg");
+}
+
+menuitem[data-l10n-id="zen-tab-archive-workspace-show"] {
+  --menu-image: url("chrome://browser/skin/zen-icons/library.svg");
+}
+
+menuitem[data-l10n-id="zen-tab-archive-row-menu-restore"],
+menuitem[data-l10n-id="zen-tab-archive-row-menu-restore-remove"],
+menuitem[data-l10n-id="zen-tab-archive-library-restore-all"],
+menuitem[data-l10n-id="zen-tab-archive-library-restore-matching"] {
+  --menu-image: url("chrome://browser/skin/zen-icons/u-turn-to-left.svg");
+}
+
+menuitem[data-l10n-id="zen-tab-archive-row-menu-restore-background"] {
+  --menu-image: url("chrome://browser/skin/zen-icons/tab.svg");
+}
+
+menuitem[data-l10n-id="zen-tab-archive-row-menu-restore-current-space"] {
+  --menu-image: url("chrome://browser/skin/zen-icons/open.svg");
+}
+
+menu[data-l10n-id="zen-tab-archive-row-menu-restore-to-space"] {
+  --menu-image: url("chrome://browser/skin/zen-icons/folder.svg");
+}
+
+menuitem[data-l10n-id="zen-tab-archive-row-menu-restore-keep"] {
+  --menu-image: url("chrome://browser/skin/zen-icons/duplicate-tab.svg");
+}
+
+menuitem[data-l10n-id="zen-tab-archive-row-menu-copy"] {
+  --menu-image: url("chrome://browser/skin/zen-icons/edit-copy.svg");
+}
+
+menuitem[data-l10n-id="zen-tab-archive-row-menu-remove"],
+menuitem[data-l10n-id="zen-tab-archive-library-clear-all"],
+menuitem[data-l10n-id="zen-tab-archive-library-clear-matching"] {
+  --menu-image: url("chrome://browser/skin/zen-icons/edit-delete.svg");
+}

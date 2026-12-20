@@ -1006,6 +1006,16 @@ function setupTabContextMenu() {
     return tabs.filter(canManualArchive);
   };
 
+  let soonBadgeLabel = "soon";
+  document.l10n
+    ?.formatValue("zen-tab-archive-context-badge-soon")
+    .then(value => {
+      if (value) {
+        soonBadgeLabel = value;
+      }
+    })
+    .catch(() => {});
+
   contextMenu.addEventListener("popupshowing", event => {
     if (event.target !== contextMenu) {
       return;
@@ -1013,23 +1023,20 @@ function setupTabContextMenu() {
     const tabs = contextTabs();
     item.hidden = !tabs.length;
     if (!tabs.length) {
+      item.removeAttribute("badge");
       return;
-    }
-    if (tabs.length === 1) {
-      const remaining = getTabAutoArchiveRemainingMs(tabs[0]);
-      if (remaining !== null) {
-        const when = formatDurationShort(remaining);
-        if (when) {
-          document.l10n.setAttributes(item, "zen-tab-archive-context-menu-in", { when });
-        } else {
-          document.l10n.setAttributes(item, "zen-tab-archive-context-menu-due");
-        }
-        return;
-      }
     }
     document.l10n.setAttributes(item, "zen-tab-archive-context-menu", {
       tabCount: tabs.length,
     });
+    if (tabs.length === 1) {
+      const remaining = getTabAutoArchiveRemainingMs(tabs[0]);
+      if (remaining !== null) {
+        item.setAttribute("badge", formatDurationShort(remaining) || soonBadgeLabel);
+        return;
+      }
+    }
+    item.removeAttribute("badge");
   });
 
   item.addEventListener("command", () => {
@@ -1192,6 +1199,7 @@ function setupWorkspaceContextMenu() {
     nodes.push(
       el("menuseparator"),
       el("menuitem", {
+        class: "sine-cmi-icon",
         "data-l10n-id": "zen-tab-archive-workspace-sweep",
         oncommand: async () => {
           const count = await TabArchive.runAutoArchiveSweep({ force: true, workspaceId: wsId });
@@ -1201,10 +1209,12 @@ function setupWorkspaceContextMenu() {
         },
       }),
       el("menuitem", {
+        class: "sine-cmi-icon",
         "data-l10n-id": "zen-tab-archive-workspace-archive-all",
         oncommand: () => archiveAllUnpinnedInSpace(wsId),
       }),
       el("menuitem", {
+        class: "sine-cmi-icon",
         "data-l10n-id": "zen-tab-archive-workspace-show",
         oncommand: () => openArchivedForSpace(wsId),
       })

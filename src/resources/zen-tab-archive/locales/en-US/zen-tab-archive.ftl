@@ -26,10 +26,7 @@ zen-tab-archive-context-menu =
         [one] Archive Tab
        *[other] Archive { $tabCount } Tabs
     }
-zen-tab-archive-context-menu-in =
-    .label = Archive Tab (auto-archive in { $when })
-zen-tab-archive-context-menu-due =
-    .label = Archive Tab (auto-archive soon)
+zen-tab-archive-context-badge-soon = soon
 
 zen-tab-archive-workspace-menu =
     .label = Tab Archive
