@@ -455,6 +455,7 @@ export const ARCHIVE_SEARCH_MODE_KEYWORDS = Object.freeze(["Archived"]);
 export const URLBAR_MIN_QUERY_LENGTH = 2;
 export const URLBAR_MAX_RESULTS = 3;
 export const URLBAR_MAX_PREFIXED_RESULTS = 8;
+export const URLBAR_MAX_SEARCH_MODE_RESULTS = 15;
 
 const URLBAR_PREFIX_RE = /^arc\s+/i;
 const URLBAR_PROTOCOL_RE = /^[a-z][a-z0-9+.-]*:/i;
@@ -570,6 +571,7 @@ export function parseUrlbarArchiveQuery(rawSearchString, { inSearchMode = false 
  *   inSearchMode?: boolean,
  *   maxResults?: number,
  *   maxPrefixedResults?: number,
+ *   maxSearchModeResults?: number,
  * }} options
  * @returns {{ isPrefixed: boolean, tokens: string[], entries: object[] }}
  */
@@ -581,6 +583,7 @@ export function matchArchivedEntriesForUrlbar(
     inSearchMode = false,
     maxResults = URLBAR_MAX_RESULTS,
     maxPrefixedResults = URLBAR_MAX_PREFIXED_RESULTS,
+    maxSearchModeResults = URLBAR_MAX_SEARCH_MODE_RESULTS,
   }
 ) {
   const parsed = parseUrlbarArchiveQuery(searchString, { inSearchMode });
@@ -588,7 +591,11 @@ export function matchArchivedEntriesForUrlbar(
     return { isPrefixed: Boolean(parsed?.isPrefixed), tokens: parsed?.tokens ?? [], entries: [] };
   }
 
-  const limit = parsed.isPrefixed ? maxPrefixedResults : maxResults;
+  const limit = inSearchMode
+    ? maxSearchModeResults
+    : parsed.isPrefixed
+      ? maxPrefixedResults
+      : maxResults;
   const scoped = entries.filter(entry => entry?.workspaceId === activeWorkspaceId);
   if (!scoped.length || limit <= 0) {
     return { isPrefixed: parsed.isPrefixed, tokens: parsed.tokens, entries: [] };

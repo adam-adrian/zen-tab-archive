@@ -13,6 +13,7 @@ import {
   DEFAULT_RETENTION_MS,
   MIN_ARCHIVE_AFTER_MS,
   MS,
+  URLBAR_MAX_SEARCH_MODE_RESULTS,
   byArchivedAtDesc,
   formatDurationShort,
   matchArchivedEntriesForUrlbar,
@@ -255,6 +256,10 @@ class TabArchiveStore {
           }
           const inSearchMode = queryContext.searchMode?.source === ARCHIVE_RESULT_SOURCE;
           if (inSearchMode) {
+            queryContext.maxResults = Math.max(
+              queryContext.maxResults || 0,
+              URLBAR_MAX_SEARCH_MODE_RESULTS
+            );
             return true;
           }
           if (queryContext.searchMode) {
@@ -276,6 +281,12 @@ class TabArchiveStore {
           }
           const activeWorkspaceId = win.gZenWorkspaces?.activeWorkspace || "";
           const inSearchMode = queryContext.searchMode?.source === ARCHIVE_RESULT_SOURCE;
+          if (inSearchMode) {
+            queryContext.maxResults = Math.max(
+              queryContext.maxResults || 0,
+              URLBAR_MAX_SEARCH_MODE_RESULTS
+            );
+          }
           const { isPrefixed, tokens, entries } = matchArchivedEntriesForUrlbar(store.entries, {
             activeWorkspaceId,
             searchString: queryContext.searchString,
@@ -319,19 +330,16 @@ class TabArchiveStore {
                 ) || []
               : [];
 
-            const heuristic = inSearchMode && index === 0 && tokens.length > 0;
-            const suggestedIndex = heuristic
-              ? undefined
-              : inSearchMode
-                ? index
-                : (isPrefixed ? 1 : 2) + index;
+            // Local search modes drop `heuristic: true` results in UrlbarProvidersManager
+            // unless they are autofill or ZEN_ACTIONS, so keep all entries non-heuristic.
+            const suggestedIndex = inSearchMode ? index : (isPrefixed ? 1 : 2) + index;
 
             addCallback(
               this,
               new UrlbarResult({
                 type: UrlbarShared.RESULT_TYPE.DYNAMIC,
                 source: inSearchMode ? ARCHIVE_RESULT_SOURCE : UrlbarShared.RESULT_SOURCE.TABS,
-                heuristic,
+                heuristic: false,
                 suggestedIndex,
                 payload: {
                   dynamicType: URLBAR_DYNAMIC_TYPE,

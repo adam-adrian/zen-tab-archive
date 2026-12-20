@@ -1058,6 +1058,32 @@ test("parseUrlbarArchiveQuery and matchArchivedEntriesForUrlbar enforce prefixes
   assert.equal(prefixedQuery.entries.length, 4);
   assert.ok(!prefixedQuery.entries.some(e => e.id === "other-space"));
 
+  // Native Search Mode allows up to 15 results; `arc ` prefix stays at 8
+  const manyEntries = Array.from({ length: 20 }, (_, i) =>
+    makeEntry(`many-${i}`, {
+      workspaceId: "ws-many",
+      title: `Archived Page ${i}`,
+      url: `https://example.com/page/${i}`,
+      archivedAt: now - i * 1000,
+    })
+  );
+  assert.equal(
+    matchArchivedEntriesForUrlbar(manyEntries, {
+      activeWorkspaceId: "ws-many",
+      searchString: "",
+      inSearchMode: true,
+    }).entries.length,
+    15
+  );
+  assert.equal(
+    matchArchivedEntriesForUrlbar(manyEntries, {
+      activeWorkspaceId: "ws-many",
+      searchString: "arc ",
+      inSearchMode: false,
+    }).entries.length,
+    8
+  );
+
   // Missing activeWorkspaceId returns nothing
   assert.deepEqual(
     matchArchivedEntriesForUrlbar(entries, {
@@ -1245,22 +1271,27 @@ test("TabArchive registers native @archived Search Mode and UrlbarProvider, rest
         }),
       ]);
 
-      // Query in native Archived Search Mode: uses ARCHIVE_RESULT_SOURCE and sets heuristic on top match
+      // Query in native Archived Search Mode: bumps maxResults to 15, uses ARCHIVE_RESULT_SOURCE,
+      // and keeps results non-heuristic so UrlbarProvidersManager does not drop the top match.
       const emitted = [];
+      const searchModeContext = {
+        isPrivate: false,
+        canceled: false,
+        maxResults: 10,
+        searchMode: { source: ARCHIVE_RESULT_SOURCE },
+        searchString: "zen",
+      };
+      assert.equal(await provider.isActive(searchModeContext), true);
+      assert.equal(searchModeContext.maxResults, 15);
       await provider.startQuery(
-        {
-          isPrivate: false,
-          canceled: false,
-          searchMode: { source: ARCHIVE_RESULT_SOURCE },
-          searchString: "zen",
-        },
+        searchModeContext,
         (_prov, result) => emitted.push(result),
         { browserWindow: win }
       );
       assert.equal(emitted.length, 1);
       assert.equal(emitted[0].source, ARCHIVE_RESULT_SOURCE);
-      assert.equal(emitted[0].heuristic, true);
-      assert.equal(emitted[0].suggestedIndex, undefined);
+      assert.equal(emitted[0].heuristic, false);
+      assert.equal(emitted[0].suggestedIndex, 0);
       assert.equal(emitted[0].payload.archiveId, "in-ws1");
       assert.equal(emitted[0].payload.icon, "page-icon:https://docs.zen-browser.app/");
       assert.deepEqual(emitted[0].payload.titleHighlights, [[0, 3]]);
