@@ -1475,9 +1475,23 @@ test("TabArchive registers native @archived Search Mode and UrlbarProvider, rest
       await new Promise(r => setTimeout(r, 20));
       assert.equal(restoreFailedToasts, 1);
 
+      // Toggling the mod off in Sine tears down all windows -> unregisters URL bar provider,
+      // and re-registering a window cleanly restores it without duplicates.
+      TabArchive.unregisterWindow(win, { deactivateIfEmpty: true });
+      assert.equal(unregistered, 1);
+      assert.equal(registered.has("ZenTabArchiveUrlbarProvider"), false);
+      assert.equal(MockUrlbarShared.RESULT_SOURCE.ARCHIVED, undefined);
+      TabArchive.registerWindow(win, {
+        async restoreEntries(entries) {
+          return entries;
+        },
+      });
+      assert.equal(registered.has("ZenTabArchiveUrlbarProvider"), true);
+      assert.equal(MockUrlbarShared.RESULT_SOURCE.ARCHIVED, ARCHIVE_RESULT_SOURCE);
+
       // quit-application-granted unregisters provider and restores UrlbarShared + UrlbarTokenizer
       TabArchive.observe(null, "quit-application-granted", "");
-      assert.equal(unregistered, 1);
+      assert.equal(unregistered, 2);
       assert.equal(MockUrlbarShared.RESULT_SOURCE.ARCHIVED, undefined);
       assert.equal(MockUrlbarShared.LOCAL_SEARCH_MODES.length, 1);
     } finally {

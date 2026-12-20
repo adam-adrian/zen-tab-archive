@@ -775,11 +775,23 @@ class TabArchiveStore {
     if (lazy.PrivateBrowsingUtils.isWindowPrivate(window)) {
       return;
     }
+    const wasEmpty = this.#windows.size === 0;
     this.#windows.set(window, hooks);
+    if (wasEmpty && !this.#shuttingDown) {
+      if (!this.#urlbarProvider) {
+        this.#registerUrlbarProvider();
+      }
+      this.#rescheduleTimer();
+    }
   }
 
-  unregisterWindow(window) {
+  unregisterWindow(window, { deactivateIfEmpty = false } = {}) {
     this.#windows.delete(window);
+    if (deactivateIfEmpty && this.#windows.size === 0) {
+      this.#sweepTimer.cancel();
+      this.#startupTimer.cancel();
+      this.#unregisterUrlbarProvider();
+    }
   }
 
   startupDone() {
