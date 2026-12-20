@@ -5,7 +5,6 @@
   "type": "module",
   "description": "Arc-style auto-archiving for inactive tabs in Zen Browser, with a dedicated Archived section in Zen Library.",
   "scripts": {
-    "test": "node --test tools/archive.test.mjs",
-    "sprite": "python3 tools/make-sprite.py"
+    "test": "node --test tools/archive.test.mjs"
   }
 }

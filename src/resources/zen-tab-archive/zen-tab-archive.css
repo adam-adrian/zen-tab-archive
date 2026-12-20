@@ -3,7 +3,7 @@
 /* --- Library section icon & rows ----------------------------------------- */
 
 [data-section="archived"] :is(.zen-library-tab-icon-image, .empty-state-icon-image) {
-  background-image: url("archive-sprite.svg");
+  background-image: url("chrome://browser/skin/zen-icons/library/library-history-sprite.svg");
 }
 
 .zen-tab-archive-row-icon {

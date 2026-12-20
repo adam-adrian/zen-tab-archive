@@ -50,8 +50,7 @@ In Browser Console, `window.gZenTabArchive` exposes helpers including `gZenTabAr
 ## Development
 
 ```bash
-npm test      # Run unit tests (Node built-in test runner)
-npm run sprite # Regenerate the 36-frame Zen Library icon sprite
+npm test # Run unit tests (Node built-in test runner)
 ```
 
 ## License
