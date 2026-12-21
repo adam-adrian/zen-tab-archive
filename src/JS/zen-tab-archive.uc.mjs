@@ -2278,14 +2278,15 @@ async function setupLibrarySection() {
 
 function loadStyles() {
   const uri = Services.io.newURI(`${RES}zen-tab-archive.css`);
-  if (!window.windowUtils.isSheetRegistered?.(uri, window.windowUtils.AUTHOR_SHEET)) {
-    window.windowUtils.loadSheet(uri, window.windowUtils.AUTHOR_SHEET);
-  }
+  // nsIDOMWindowUtils has no isSheetRegistered(); remove any existing sheet
+  // first so hot-reloading in Sine never throws NS_ERROR_ILLEGAL_VALUE.
+  try {
+    window.windowUtils.removeSheet(uri, window.windowUtils.AUTHOR_SHEET);
+  } catch {}
+  window.windowUtils.loadSheet(uri, window.windowUtils.AUTHOR_SHEET);
   onCleanup(() => {
     try {
-      if (window.windowUtils.isSheetRegistered?.(uri, window.windowUtils.AUTHOR_SHEET)) {
-        window.windowUtils.removeSheet(uri, window.windowUtils.AUTHOR_SHEET);
-      }
+      window.windowUtils.removeSheet(uri, window.windowUtils.AUTHOR_SHEET);
     } catch {}
   });
 }
