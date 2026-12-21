@@ -139,7 +139,11 @@
 
 /* --- Tab Context Menu Countdown Badge ------------------------------------ */
 
-menuitem:is(#zen-tab-archive-context, [data-l10n-id="zen-tab-archive-context-menu"])[badge]::after {
+menuitem:is(
+  #zen-tab-archive-context,
+  #zen-tab-archive-context-split,
+  [data-l10n-id="zen-tab-archive-context-menu"]
+)[badge]::after {
   background-image: url("chrome://browser/skin/zen-icons/selectable/time.svg");
   background-repeat: no-repeat;
   background-position: calc(var(--space-small) - 2px) center;
@@ -150,7 +154,11 @@ menuitem:is(#zen-tab-archive-context, [data-l10n-id="zen-tab-archive-context-men
   font-variant-numeric: tabular-nums;
 }
 
-menuitem:is(#zen-tab-archive-context, [data-l10n-id="zen-tab-archive-context-menu"])[badge]:-moz-locale-dir(rtl)::after {
+menuitem:is(
+  #zen-tab-archive-context,
+  #zen-tab-archive-context-split,
+  [data-l10n-id="zen-tab-archive-context-menu"]
+)[badge]:-moz-locale-dir(rtl)::after {
   background-position: right calc(var(--space-small) - 2px) center;
 }
 
@@ -174,6 +182,7 @@ menuitem[data-l10n-id="zen-tab-archive-workspace-show"] {
   --menu-image: url("chrome://browser/skin/zen-icons/library.svg");
 }
 
+#zen-tab-archive-context-split,
 menuitem[data-l10n-id="zen-tab-archive-row-menu-restore-split"] {
   --menu-image: url("chrome://browser/skin/zen-icons/split.svg");
 }

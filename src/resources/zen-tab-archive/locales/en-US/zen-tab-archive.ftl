@@ -27,6 +27,8 @@ zen-tab-archive-context-menu =
         [one] Archive Tab
        *[other] Archive { $tabCount } Tabs
     }
+zen-tab-archive-context-split =
+    .label = Archive Split View ({ $tabCount } Tabs)
 zen-tab-archive-context-undo =
     .label = { $tabCount ->
         [one] Reopen Last Archived Tab

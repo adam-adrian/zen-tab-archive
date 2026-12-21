@@ -529,6 +529,29 @@ function entryFromTab(tab, { reason = "manual", now = Date.now() } = {}) {
 
 // --- Archiving & Restoring ---------------------------------------------------
 
+function getLiveSplitGroupTabs(tab) {
+  if (!tab) {
+    return [];
+  }
+  const groups = window.gZenViewSplitter?._data;
+  if (Array.isArray(groups)) {
+    const group = groups.find(g => Array.isArray(g?.tabs) && g.tabs.includes(tab));
+    if (group?.tabs?.length) {
+      return group.tabs.filter(canManualArchive);
+    }
+  }
+  if (tab.group?.hasAttribute("split-view-group") && Array.isArray(tab.group.tabs)) {
+    return [...tab.group.tabs].filter(canManualArchive);
+  }
+  const groupId = getSplitGroupId(tab);
+  if (groupId) {
+    return allWindowTabs().filter(
+      other => getSplitGroupId(other) === groupId && canManualArchive(other)
+    );
+  }
+  return [];
+}
+
 function getLiveSplitMeta(tab) {
   const groups = window.gZenViewSplitter?._data;
   if (Array.isArray(groups)) {
@@ -1203,6 +1226,7 @@ function setupTabContextMenu() {
   }
 
   document.getElementById("zen-tab-archive-context")?.remove();
+  document.getElementById("zen-tab-archive-context-split")?.remove();
   document.getElementById("zen-tab-archive-context-undo")?.remove();
 
   const item = el("menuitem", {
@@ -1211,11 +1235,18 @@ function setupTabContextMenu() {
     "data-l10n-args": JSON.stringify({ tabCount: 1 }),
   });
 
+  const splitItem = el("menuitem", {
+    id: "zen-tab-archive-context-split",
+    "data-l10n-id": "zen-tab-archive-context-split",
+    "data-l10n-args": JSON.stringify({ tabCount: 2 }),
+    hidden: true,
+  });
+
   const anchor = document.getElementById("context_unloadTab");
   if (anchor?.parentNode === contextMenu) {
-    anchor.after(item);
+    anchor.after(item, splitItem);
   } else {
-    contextMenu.append(item);
+    contextMenu.append(item, splitItem);
   }
 
   const undoItem = el("menuitem", {
@@ -1259,19 +1290,40 @@ function setupTabContextMenu() {
     item.hidden = !tabs.length;
     if (!tabs.length) {
       item.removeAttribute("badge");
+      splitItem.hidden = true;
+      splitItem.removeAttribute("badge");
       return;
     }
     document.l10n.setAttributes(item, "zen-tab-archive-context-menu", {
       tabCount: tabs.length,
     });
-    if (tabs.length === 1) {
-      const remaining = getTabAutoArchiveRemainingMs(tabs[0]);
-      if (remaining !== null) {
-        item.setAttribute("badge", formatDurationShort(remaining) || soonBadgeLabel);
-        return;
+
+    const splitTabs = tabs.length === 1 ? getLiveSplitGroupTabs(tabs[0]) : [];
+    const showSplit = splitTabs.length >= 2;
+    splitItem.hidden = !showSplit;
+
+    const remaining = tabs.length === 1 ? getTabAutoArchiveRemainingMs(tabs[0]) : null;
+    const badgeValue = remaining !== null ? formatDurationShort(remaining) || soonBadgeLabel : null;
+
+    if (showSplit) {
+      document.l10n.setAttributes(splitItem, "zen-tab-archive-context-split", {
+        tabCount: splitTabs.length,
+      });
+      item.removeAttribute("badge");
+      if (badgeValue) {
+        splitItem.setAttribute("badge", badgeValue);
+      } else {
+        splitItem.removeAttribute("badge");
       }
+      return;
     }
-    item.removeAttribute("badge");
+
+    splitItem.removeAttribute("badge");
+    if (badgeValue) {
+      item.setAttribute("badge", badgeValue);
+    } else {
+      item.removeAttribute("badge");
+    }
   };
 
   contextMenu.addEventListener("popupshowing", onPopupShowing);
@@ -1283,9 +1335,18 @@ function setupTabContextMenu() {
     }
   });
 
+  splitItem.addEventListener("command", () => {
+    const tabs = contextTabs();
+    const splitTabs = tabs.length ? getLiveSplitGroupTabs(tabs[0]) : [];
+    if (splitTabs.length >= 2) {
+      archiveTabs(splitTabs, { reason: "manual", showToast: true });
+    }
+  });
+
   onCleanup(() => {
     contextMenu.removeEventListener("popupshowing", onPopupShowing);
     item.remove();
+    splitItem.remove();
     undoItem.remove();
   });
 
