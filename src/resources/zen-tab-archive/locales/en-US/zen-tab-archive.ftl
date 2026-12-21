@@ -27,6 +27,11 @@ zen-tab-archive-context-menu =
         [one] Archive Tab
        *[other] Archive { $tabCount } Tabs
     }
+zen-tab-archive-context-undo =
+    .label = { $tabCount ->
+        [one] Reopen Last Archived Tab
+       *[other] Reopen Last Archived Split ({ $tabCount } Tabs)
+    }
 zen-tab-archive-context-badge-soon = soon
 
 zen-tab-archive-workspace-menu =

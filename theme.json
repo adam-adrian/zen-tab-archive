@@ -14,7 +14,7 @@
   ],
   "preferences": "preferences.json",
   "createdAt": "2026-12-20",
-  "updatedAt": "2026-12-20T17:08:24Z",
+  "updatedAt": "2026-12-21T00:17:26Z",
   "scripts": {
     "src/JS/zen-tab-archive.uc.mjs": {
       "include": [

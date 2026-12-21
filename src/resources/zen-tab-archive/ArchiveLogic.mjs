@@ -407,6 +407,30 @@ export function getSplitGroupPeers(entries, entry) {
 }
 
 /**
+ * Returns the most recently archived entry (or split-view batch if the latest
+ * entry belongs to an archived split view with >= 2 remaining peers) in
+ * `activeWorkspaceId`.
+ *
+ * @param {object[]} entries
+ * @param {string|null|undefined} activeWorkspaceId
+ * @returns {object[]}
+ */
+export function getLastArchivedBatch(entries, activeWorkspaceId) {
+  if (!Array.isArray(entries) || !entries.length) {
+    return [];
+  }
+  const scoped = activeWorkspaceId
+    ? entries.filter(entry => entry?.workspaceId === activeWorkspaceId)
+    : [...entries];
+  if (!scoped.length) {
+    return [];
+  }
+  const sorted = [...scoped].sort(byArchivedAtDesc);
+  const latest = sorted[0];
+  return getSplitGroupPeers(sorted, latest);
+}
+
+/**
  * Groups restored `{ entry, tab }` pairs that share an archived `splitGroupId`
  * (only groups with >= 2 restored tabs) in original split order.
  *

@@ -15,6 +15,7 @@ import {
   computeAutoArchiveRemainingMs,
   dedupeArchiveEntries,
   formatDurationShort,
+  getLastArchivedBatch,
   getSplitGroupPeers,
   groupRestoredSplitTabs,
   isBlankOrInternalUrl,
@@ -1627,6 +1628,34 @@ test("deduplication, split-view metadata validation/grouping, and TabArchive sto
   assert.deepEqual(
     getSplitGroupPeers([incoming[1]], incoming[1]).map(e => e.id),
     ["split-a"]
+  );
+
+  // Reopen Last Archived Tab: strictly active Space, returns split batch if latest is a split
+  assert.deepEqual(
+    getLastArchivedBatch(
+      [
+        makeEntry("ws1-older", { workspaceId: "ws-1", archivedAt: now - 5000 }),
+        makeEntry("ws1-split-2", {
+          workspaceId: "ws-1",
+          splitGroupId: "sg-latest",
+          splitIndex: 1,
+          archivedAt: now - 1000,
+        }),
+        makeEntry("ws1-split-1", {
+          workspaceId: "ws-1",
+          splitGroupId: "sg-latest",
+          splitIndex: 0,
+          archivedAt: now - 1000,
+        }),
+        makeEntry("ws2-newer", { workspaceId: "ws-2", archivedAt: now }),
+      ],
+      "ws-1"
+    ).map(e => e.id),
+    ["ws1-split-1", "ws1-split-2"]
+  );
+  assert.deepEqual(
+    getLastArchivedBatch([makeEntry("ws2-only", { workspaceId: "ws-2", archivedAt: now })], "ws-1"),
+    []
   );
   const grouped = groupRestoredSplitTabs([
     { entry: incoming[2], tab: "tab-b" },

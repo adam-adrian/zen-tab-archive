@@ -178,6 +178,8 @@ menuitem[data-l10n-id="zen-tab-archive-row-menu-restore-split"] {
   --menu-image: url("chrome://browser/skin/zen-icons/split.svg");
 }
 
+#zen-tab-archive-context-undo,
+#zen-tab-archive-toolbar-undo,
 menuitem[data-l10n-id="zen-tab-archive-row-menu-restore"],
 menuitem[data-l10n-id="zen-tab-archive-row-menu-restore-remove"],
 menuitem[data-l10n-id="zen-tab-archive-library-restore-all"],

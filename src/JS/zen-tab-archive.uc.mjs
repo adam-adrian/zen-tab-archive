@@ -27,6 +27,7 @@ const {
   WORKSPACE_DURATION_PRESETS,
   computeAutoArchiveRemainingMs,
   formatDurationShort,
+  getLastArchivedBatch,
   getSplitGroupPeers,
   groupRestoredSplitTabs,
   isBlankOrInternalUrl,
@@ -1043,6 +1044,32 @@ function archiveSelectedTabs() {
   return archiveTabs(tabs, { reason: "manual", showToast: true });
 }
 
+function getLastArchivedForActiveSpace() {
+  const activeSpace = window.gZenWorkspaces?.activeWorkspace || "";
+  return getLastArchivedBatch(TabArchive.entries, activeSpace);
+}
+
+async function reopenLastArchivedTab() {
+  await TabArchive.load().catch(() => {});
+  const batch = getLastArchivedForActiveSpace();
+  if (!batch.length) {
+    return [];
+  }
+  return TabArchive.restore(
+    batch.map(entry => entry.id),
+    {
+      window,
+      select: true,
+      selectedId: batch[0].id,
+      restoreSplitViews: batch.length >= 2,
+    }
+  ).catch(e => {
+    console.error("Zen Tab Archive: reopen last archived failed", e);
+    toast("zen-tab-archive-toast-restore-failed", { timeout: 4000 });
+    return [];
+  });
+}
+
 function showArchivedTabs() {
   setPendingSpaceFilter(null);
   const Library = customElements.get("zen-library");
@@ -1062,6 +1089,7 @@ function setupCommandsAndKeys() {
   document.getElementById("zen-tab-archive-keyset")?.remove();
   const commands = el("commandset", { id: "zen-tab-archive-commandset" }, [
     el("command", { id: "cmd_zenTabArchive", oncommand: () => archiveSelectedTabs() }),
+    el("command", { id: "cmd_zenTabArchiveUndo", oncommand: () => reopenLastArchivedTab() }),
     el("command", { id: "cmd_zenTabArchiveShow", oncommand: () => showArchivedTabs() }),
   ]);
   const keys = el("keyset", { id: "zen-tab-archive-keyset" }, [
@@ -1070,6 +1098,10 @@ function setupCommandsAndKeys() {
       key: "A",
       modifiers: "alt,shift",
       command: "cmd_zenTabArchive",
+    }),
+    el("key", {
+      id: "zen-tab-archive-undo-key",
+      command: "cmd_zenTabArchiveUndo",
     }),
     el("key", {
       id: "zen-tab-archive-show-key",
@@ -1156,6 +1188,14 @@ function setupMenubar() {
   });
 }
 
+function syncUndoArchiveMenuItem(item) {
+  const batch = getLastArchivedForActiveSpace();
+  item.disabled = !batch.length;
+  document.l10n.setAttributes(item, "zen-tab-archive-context-undo", {
+    tabCount: Math.max(1, batch.length),
+  });
+}
+
 function setupTabContextMenu() {
   const contextMenu = document.getElementById("tabContextMenu");
   if (!contextMenu) {
@@ -1163,6 +1203,7 @@ function setupTabContextMenu() {
   }
 
   document.getElementById("zen-tab-archive-context")?.remove();
+  document.getElementById("zen-tab-archive-context-undo")?.remove();
 
   const item = el("menuitem", {
     id: "zen-tab-archive-context",
@@ -1175,6 +1216,21 @@ function setupTabContextMenu() {
     anchor.after(item);
   } else {
     contextMenu.append(item);
+  }
+
+  const undoItem = el("menuitem", {
+    id: "zen-tab-archive-context-undo",
+    "data-l10n-id": "zen-tab-archive-context-undo",
+    "data-l10n-args": JSON.stringify({ tabCount: 1 }),
+    key: "zen-tab-archive-undo-key",
+    command: "cmd_zenTabArchiveUndo",
+  });
+
+  const undoAnchor = document.getElementById("context_undoCloseTab");
+  if (undoAnchor?.parentNode === contextMenu) {
+    undoAnchor.after(undoItem);
+  } else {
+    item.after(undoItem);
   }
 
   const contextTabs = () => {
@@ -1198,6 +1254,7 @@ function setupTabContextMenu() {
     if (event.target !== contextMenu) {
       return;
     }
+    syncUndoArchiveMenuItem(undoItem);
     const tabs = contextTabs();
     item.hidden = !tabs.length;
     if (!tabs.length) {
@@ -1229,7 +1286,40 @@ function setupTabContextMenu() {
   onCleanup(() => {
     contextMenu.removeEventListener("popupshowing", onPopupShowing);
     item.remove();
+    undoItem.remove();
   });
+
+  // Also place Reopen Last Archived Tab right after Reopen Closed Tab on the
+  // empty tabbar / sidebar context menu.
+  const toolbarMenu = document.getElementById("toolbar-context-menu");
+  const toolbarUndoAnchor = document.getElementById("toolbar-context-undoCloseTab");
+  if (toolbarMenu && toolbarUndoAnchor?.parentNode === toolbarMenu) {
+    document.getElementById("zen-tab-archive-toolbar-undo")?.remove();
+    const toolbarUndoItem = el("menuitem", {
+      id: "zen-tab-archive-toolbar-undo",
+      contexttype: "tabbar",
+      "data-l10n-id": "zen-tab-archive-context-undo",
+      "data-l10n-args": JSON.stringify({ tabCount: 1 }),
+      key: "zen-tab-archive-undo-key",
+      command: "cmd_zenTabArchiveUndo",
+    });
+    toolbarUndoAnchor.after(toolbarUndoItem);
+
+    const onToolbarShowing = event => {
+      if (event.target !== toolbarMenu) {
+        return;
+      }
+      toolbarUndoItem.hidden = toolbarUndoAnchor.hidden;
+      if (!toolbarUndoItem.hidden) {
+        syncUndoArchiveMenuItem(toolbarUndoItem);
+      }
+    };
+    toolbarMenu.addEventListener("popupshowing", onToolbarShowing);
+    onCleanup(() => {
+      toolbarMenu.removeEventListener("popupshowing", onToolbarShowing);
+      toolbarUndoItem.remove();
+    });
+  }
 }
 
 function setupWorkspaceContextMenu() {
@@ -2302,6 +2392,7 @@ if (!isPrivate) {
     archiveTabs,
     archiveSelectedTabs,
     archiveAllUnpinnedInSpace,
+    reopenLastArchivedTab,
     showArchivedTabs,
     openArchivedForSpace,
     showRestoreFailedToast: () => toast("zen-tab-archive-toast-restore-failed", { timeout: 4000 }),
