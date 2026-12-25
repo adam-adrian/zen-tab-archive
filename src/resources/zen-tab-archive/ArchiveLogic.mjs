@@ -29,6 +29,8 @@ export const WORKSPACE_DURATION_PRESETS = Object.freeze([
   "30d",
 ]);
 
+export const SNOOZE_DURATION_PRESETS = Object.freeze(["1h", "3h", "6h", "24h"]);
+
 const DURATION_RE = /^(\d+(?:\.\d+)?)\s*([mhdw])$/i;
 const BLANK_URLS = new Set(["", "about:blank", "about:newtab", "about:home"]);
 const SAFE_DATA_ICON_RE =
@@ -794,6 +796,12 @@ function thresholdFor(desc, { thresholdMs, getThresholdMs }) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
 }
 
+function dueAtFor(desc, threshold) {
+  const baseDue = desc.lastAccessed + threshold;
+  const snoozed = Number.isFinite(desc.snoozedUntil) && desc.snoozedUntil > 0 ? desc.snoozedUntil : 0;
+  return Math.max(baseDue, snoozed);
+}
+
 /**
  * Checks whether a single tab descriptor is eligible for automatic archiving
  * (ignoring split-view peer coordination, which is handled at group level).
@@ -804,6 +812,8 @@ function thresholdFor(desc, { thresholdMs, getThresholdMs }) {
  *   thresholdMs?: number,
  *   getThresholdMs?: (desc: object) => number|null,
  *   skipAudible?: boolean,
+ *   excludedDomains?: string[],
+ *   excludedUrls?: string[],
  * }} options
  * @returns {boolean}
  */
@@ -815,7 +825,7 @@ export function isTabEligibleForAutoArchive(desc, options) {
   if (threshold === null) {
     return false;
   }
-  return options.now - desc.lastAccessed >= threshold;
+  return options.now >= dueAtFor(desc, threshold);
 }
 
 /**
@@ -895,7 +905,7 @@ export function computeAutoArchiveRemainingMs(targetDesc, allDescriptors, option
     targetDesc.splitGroupId !== "";
 
   if (!hasSplit) {
-    return Math.max(0, targetDesc.lastAccessed + ownThreshold - options.now);
+    return Math.max(0, dueAtFor(targetDesc, ownThreshold) - options.now);
   }
 
   const groupKey = String(targetDesc.splitGroupId);
@@ -907,7 +917,7 @@ export function computeAutoArchiveRemainingMs(targetDesc, allDescriptors, option
       String(d.splitGroupId) === groupKey
   );
   if (!peers.length) {
-    return Math.max(0, targetDesc.lastAccessed + ownThreshold - options.now);
+    return Math.max(0, dueAtFor(targetDesc, ownThreshold) - options.now);
   }
 
   let latestArchiveAt = 0;
@@ -919,9 +929,91 @@ export function computeAutoArchiveRemainingMs(targetDesc, allDescriptors, option
     if (peerThreshold === null) {
       return null;
     }
-    latestArchiveAt = Math.max(latestArchiveAt, peer.lastAccessed + peerThreshold);
+    latestArchiveAt = Math.max(latestArchiveAt, dueAtFor(peer, peerThreshold));
   }
   return Math.max(0, latestArchiveAt - options.now);
+}
+
+/**
+ * Groups pending auto-archive descriptors into UI items where split-view tabs
+ * sharing a `splitGroupId` form one atomic group. Sorted oldest-activity first.
+ *
+ * @param {object[]} descriptors
+ * @returns {Array<{
+ *   type: "tab"|"split",
+ *   key: string,
+ *   workspaceId: string,
+ *   splitGroupId: string|null,
+ *   descriptors: object[],
+ *   latestLastAccessed: number,
+ * }>}
+ */
+export function groupPendingDescriptors(descriptors) {
+  const splitGroups = new Map();
+  const items = [];
+
+  for (let i = 0; i < descriptors.length; i++) {
+    const desc = descriptors[i];
+    if (!desc) {
+      continue;
+    }
+    const hasSplit =
+      desc.splitGroupId !== null &&
+      desc.splitGroupId !== undefined &&
+      desc.splitGroupId !== "";
+    if (hasSplit) {
+      const key = String(desc.splitGroupId);
+      if (!splitGroups.has(key)) {
+        const item = {
+          type: "split",
+          key: `split:${key}`,
+          workspaceId: desc.workspaceId || "",
+          splitGroupId: key,
+          descriptors: [],
+          latestLastAccessed: 0,
+        };
+        splitGroups.set(key, item);
+        items.push(item);
+      }
+      const item = splitGroups.get(key);
+      item.descriptors.push(desc);
+      item.latestLastAccessed = Math.max(item.latestLastAccessed, desc.lastAccessed || 0);
+    } else {
+      items.push({
+        type: "tab",
+        key: `tab:${i}:${desc.url || ""}`,
+        workspaceId: desc.workspaceId || "",
+        splitGroupId: null,
+        descriptors: [desc],
+        latestLastAccessed: desc.lastAccessed || 0,
+      });
+    }
+  }
+
+  // Collapse single-member split buckets back into plain tab items.
+  for (const item of items) {
+    if (item.type === "split" && item.descriptors.length < 2) {
+      item.type = "tab";
+    }
+  }
+
+  items.sort((a, b) => a.latestLastAccessed - b.latestLastAccessed);
+  return items;
+}
+
+/**
+ * Counts pending tab descriptors per workspaceId.
+ *
+ * @param {object[]} descriptors
+ * @returns {Map<string, number>}
+ */
+export function countPendingByWorkspace(descriptors) {
+  const counts = new Map();
+  for (const desc of descriptors) {
+    const wsId = desc?.workspaceId || "";
+    counts.set(wsId, (counts.get(wsId) || 0) + 1);
+  }
+  return counts;
 }
 
 // --- URL Bar Matching & Native Search Mode -----------------------------------

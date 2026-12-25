@@ -13,12 +13,14 @@ import {
   MS,
   byArchivedAtDesc,
   computeAutoArchiveRemainingMs,
+  countPendingByWorkspace,
   dedupeArchiveEntries,
   extractDomainForExclusion,
   extractUrlForExclusion,
   formatDurationShort,
   getLastArchivedBatch,
   getSplitGroupPeers,
+  groupPendingDescriptors,
   groupRestoredSplitTabs,
   isBlankOrInternalUrl,
   isHttpUrl,
@@ -1897,6 +1899,130 @@ test("URL and per-tab exclusions handle wildcards, hashes, internal commas, spli
     // Toggle off removes cleanly
     assert.equal(TabArchive.toggleExcludedUrl("https://example.com/keep").excluded, false);
     assert.equal(TabArchive.toggleExcludedDomain("https://www.figma.com/").excluded, false);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("snooze deadlines, pending bucket grouping, and ask-before-archive store orchestration", async () => {
+  const now = 1_700_000_000_000;
+  const old = now - 20 * MS.h;
+
+  // Snooze postpones eligibility and extends countdown, including atomically for split views
+  const snoozed = makeTabDesc({
+    id: "snz",
+    workspaceId: "ws-1",
+    lastAccessed: old,
+    snoozedUntil: now + 2 * MS.h,
+  });
+  const expiredSnooze = makeTabDesc({
+    id: "snz-done",
+    workspaceId: "ws-1",
+    lastAccessed: old,
+    snoozedUntil: now - 1000,
+  });
+  const splitSnoozed = makeTabDesc({
+    id: "sp-snz",
+    workspaceId: "ws-1",
+    splitGroupId: "sg-snz",
+    lastAccessed: old,
+    snoozedUntil: now + 3 * MS.h,
+  });
+  const splitPeer = makeTabDesc({
+    id: "sp-peer",
+    workspaceId: "ws-1",
+    splitGroupId: "sg-snz",
+    lastAccessed: old,
+  });
+
+  const picked = selectAutoArchiveCandidates([snoozed, expiredSnooze, splitSnoozed, splitPeer], {
+    now,
+    thresholdMs: 12 * MS.h,
+  });
+  assert.deepEqual(
+    picked.map(d => d.id),
+    ["snz-done"]
+  );
+  assert.equal(
+    computeAutoArchiveRemainingMs(snoozed, [snoozed], { now, thresholdMs: 12 * MS.h }),
+    2 * MS.h
+  );
+  assert.equal(
+    computeAutoArchiveRemainingMs(splitPeer, [splitSnoozed, splitPeer], {
+      now,
+      thresholdMs: 12 * MS.h,
+    }),
+    3 * MS.h
+  );
+
+  // Pending grouping merges split views atomically and sorts oldest-activity first
+  const grouped = groupPendingDescriptors([
+    makeTabDesc({ id: "newer", workspaceId: "ws-1", lastAccessed: now - 13 * MS.h }),
+    makeTabDesc({
+      id: "sp-a",
+      workspaceId: "ws-2",
+      splitGroupId: "sg-1",
+      lastAccessed: now - 24 * MS.h,
+    }),
+    makeTabDesc({
+      id: "sp-b",
+      workspaceId: "ws-2",
+      splitGroupId: "sg-1",
+      lastAccessed: now - 18 * MS.h,
+    }),
+    makeTabDesc({ id: "oldest", workspaceId: "ws-1", lastAccessed: now - 30 * MS.h }),
+  ]);
+  assert.deepEqual(
+    grouped.map(g => ({ type: g.type, ids: g.descriptors.map(d => d.id), ws: g.workspaceId })),
+    [
+      { type: "tab", ids: ["oldest"], ws: "ws-1" },
+      { type: "split", ids: ["sp-a", "sp-b"], ws: "ws-2" },
+      { type: "tab", ids: ["newer"], ws: "ws-1" },
+    ]
+  );
+
+  const counts = countPendingByWorkspace([
+    makeTabDesc({ workspaceId: "ws-1" }),
+    makeTabDesc({ workspaceId: "ws-2" }),
+    makeTabDesc({ workspaceId: "ws-2" }),
+  ]);
+  assert.equal(counts.get("ws-1"), 1);
+  assert.equal(counts.get("ws-2"), 2);
+
+  // Store integration: ask-before-archive passed on auto sweep, bypassed on forced manual sweep
+  const h = await createStoreHarness({
+    "zen.tab-archive.ask-before-archive": true,
+  });
+  try {
+    const { TabArchive } = h;
+    assert.equal(TabArchive.shouldAskBeforeArchive(), true);
+
+    const sweepCalls = [];
+    let refreshCount = 0;
+    const win = { closed: false };
+    TabArchive.registerWindow(win, {
+      async scanAndArchive(opts) {
+        sweepCalls.push({ askBeforeArchive: opts.askBeforeArchive, showToast: opts.showToast });
+        return [];
+      },
+      refreshPendingBucket() {
+        refreshCount++;
+      },
+    });
+    TabArchive.startupDone();
+    // Flush startup timer immediately via direct sweep calls
+    await TabArchive.runAutoArchiveSweep({ force: false });
+    await TabArchive.runAutoArchiveSweep({ force: true });
+    assert.deepEqual(sweepCalls, [
+      { askBeforeArchive: true, showToast: true },
+      { askBeforeArchive: false, showToast: true },
+    ]);
+
+    // Pref & workspace setting changes trigger pending bucket refreshes
+    TabArchive.observe(null, "nsPref:changed", "zen.tab-archive.ask-before-archive");
+    TabArchive.observe(null, "nsPref:changed", "zen.tab-archive.excluded-urls");
+    await TabArchive.setWorkspaceSetting("ws-1", { mode: "disabled" });
+    assert.equal(refreshCount, 3);
   } finally {
     await h.cleanup();
   }

@@ -116,6 +116,10 @@
   width: max-content;
   padding: 4px var(--zen-space-8);
 
+  & + :is(button, toolbarbutton)[id^="zen-tab-archive-toast-"] {
+    margin-inline-start: 4px;
+  }
+
   &::before,
   & .button-icon,
   & .toolbarbutton-icon {
@@ -166,11 +170,28 @@ menuitem:is(
 
 #zen-tab-archive-context,
 menuitem[data-l10n-id="zen-tab-archive-context-menu"],
+menuitem[data-l10n-id="zen-tab-archive-pending-row-archive-now"],
 #zen-tab-archive-workspace-menu,
 #zen-tab-archive-file-item,
 #zen-tab-archive-history-menu,
 menuitem[data-l10n-id="zen-tab-archive-workspace-archive-all"] {
   --menu-image: url("chrome://browser/skin/zen-icons/save.svg");
+}
+
+menuitem[data-l10n-id="zen-tab-archive-pending-row-keep"] {
+  --menu-image: url("chrome://browser/skin/zen-icons/check.svg");
+}
+
+menu[data-l10n-id="zen-tab-archive-pending-row-delay"] {
+  --menu-image: url("chrome://browser/skin/zen-icons/selectable/time.svg");
+}
+
+menuitem[data-l10n-id="zen-tab-archive-pending-row-pin"] {
+  --menu-image: url("chrome://browser/skin/zen-icons/pin.svg");
+}
+
+menuitem[data-l10n-id="zen-tab-archive-pending-row-exclude-tab"] {
+  --menu-image: url("chrome://browser/skin/zen-icons/security.svg");
 }
 
 menuitem[data-l10n-id="zen-tab-archive-workspace-sweep"],
@@ -306,5 +327,323 @@ menuitem[data-l10n-id="zen-tab-archive-library-clear-matching"] {
     height: 12px;
     -moz-context-properties: fill, fill-opacity;
     fill: currentColor;
+  }
+}
+
+/* --- Pending Archive Bucket in Pinned Tabs Separator --------------------- */
+
+.zen-workspace-pinned-tabs-section[hide-separator][zen-tab-archive-has-pending="true"]
+  > .pinned-tabs-container-separator {
+  height: var(--zen-size-22);
+  opacity: 1;
+}
+
+.pinned-tabs-container-separator > toolbarbutton.zen-tab-archive-pending-button {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  pointer-events: auto !important;
+  background: color-mix(in srgb, var(--zen-primary-color, currentColor) 14%, transparent) !important;
+  border-radius: 999px;
+  padding: 2px 7px !important;
+  margin-inline: 4px 2px;
+  height: 18px;
+  min-height: 18px;
+  font-size: var(--zen-font-size-10);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: inherit;
+  list-style-image: url("chrome://browser/skin/zen-icons/save.svg");
+  -moz-context-properties: fill, fill-opacity;
+  fill: currentColor;
+  gap: 4px;
+  transition: background-color 0.15s ease, opacity 0.15s ease;
+
+  &[hidden] {
+    display: none !important;
+  }
+
+  & .toolbarbutton-icon,
+  & .toolbarbutton-text {
+    opacity: 0.82 !important;
+  }
+
+  & .toolbarbutton-icon {
+    width: 11px;
+    height: 11px;
+  }
+
+  &:is(:hover, [open="true"]) {
+    background: color-mix(in srgb, var(--zen-primary-color, currentColor) 24%, transparent) !important;
+
+    & .toolbarbutton-icon,
+    & .toolbarbutton-text {
+      opacity: 1 !important;
+    }
+  }
+
+  :root:not([zen-sidebar-expanded="true"]) & {
+    display: inline-flex !important;
+    margin-inline: auto;
+    padding: 2px 5px !important;
+
+    & .toolbarbutton-text {
+      display: none;
+    }
+
+    &::after {
+      content: attr(data-count);
+      font-size: var(--zen-font-size-10);
+      font-weight: 600;
+      line-height: 1;
+    }
+  }
+}
+
+/* --- Pending Archive Review Panel ---------------------------------------- */
+
+#zen-tab-archive-pending-panel {
+  --panel-padding: 0;
+}
+
+.zen-tab-archive-pending-container {
+  display: flex;
+  flex-direction: column;
+  width: 340px;
+  max-width: min(360px, 90vw);
+  color: var(--arrowpanel-color, inherit);
+  font-size: var(--zen-font-size-12, 12px);
+}
+
+.zen-tab-archive-pending-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 12px 10px;
+  border-bottom: 1px solid var(--panel-separator-color, color-mix(in srgb, currentColor 12%, transparent));
+}
+
+.zen-tab-archive-pending-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.zen-tab-archive-pending-title {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.zen-tab-archive-pending-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.zen-tab-archive-pending-scope {
+  display: flex;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 8px;
+  background: color-mix(in srgb, currentColor 7%, transparent);
+
+  &[hidden] {
+    display: none;
+  }
+}
+
+.zen-tab-archive-pending-scope-btn {
+  appearance: none;
+  flex: 1 1 0;
+  border: none;
+  border-radius: 6px;
+  padding: 4px 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  opacity: 0.72;
+  cursor: pointer;
+
+  &:hover {
+    opacity: 0.95;
+  }
+
+  &.active {
+    background: color-mix(in srgb, currentColor 14%, transparent);
+    opacity: 1;
+    font-weight: 600;
+  }
+}
+
+.zen-tab-archive-pending-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 6px;
+  gap: 2px;
+}
+
+.zen-tab-archive-pending-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+
+  &:hover,
+  &:focus-within {
+    background: color-mix(in srgb, currentColor 9%, transparent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--zen-accent-button-color, Highlight);
+    outline-offset: -2px;
+  }
+}
+
+.zen-tab-archive-pending-favicon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 3px;
+  object-fit: contain;
+  -moz-context-properties: fill;
+  fill: currentColor;
+}
+
+.zen-tab-archive-pending-row-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 1px;
+}
+
+.zen-tab-archive-pending-row-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  font-size: 12px;
+}
+
+.zen-tab-archive-pending-row-sub {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  opacity: 0.68;
+  overflow: hidden;
+  white-space: nowrap;
+
+  & > span {
+    flex: none;
+  }
+
+  & .zen-tab-archive-pending-host,
+  & .zen-tab-archive-pending-space {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+.zen-tab-archive-pending-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  opacity: 0.55;
+  transition: opacity 0.12s ease;
+
+  .zen-tab-archive-pending-row:is(:hover, :focus-within) & {
+    opacity: 1;
+  }
+}
+
+.zen-tab-archive-pending-icon-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+
+  &:hover {
+    background: color-mix(in srgb, currentColor 14%, transparent);
+  }
+
+  & > img {
+    width: 13px;
+    height: 13px;
+    -moz-context-properties: fill;
+    fill: currentColor;
+  }
+}
+
+.zen-tab-archive-pending-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--panel-separator-color, color-mix(in srgb, currentColor 12%, transparent));
+}
+
+.zen-tab-archive-pending-footer-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.zen-tab-archive-pending-footer-btn {
+  appearance: none;
+  border: none;
+  border-radius: 7px;
+  padding: 5px 10px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  color: inherit;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+
+  &:hover:not(:disabled) {
+    background: color-mix(in srgb, currentColor 17%, transparent);
+  }
+
+  &.primary {
+    background: var(--button-background-color-primary, var(--zen-accent-button-color, AccentColor));
+    color: var(--button-text-color-primary, AccentColorText);
+    font-weight: 600;
+
+    &:hover:not(:disabled) {
+      filter: brightness(1.08);
+    }
+  }
+
+  &:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
 }

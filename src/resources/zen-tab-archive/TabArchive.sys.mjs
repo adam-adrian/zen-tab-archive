@@ -218,6 +218,10 @@ class TabArchiveStore {
     return Services.prefs.getBoolPref(PREF_BRANCH + "show-auto-toast", true);
   }
 
+  shouldAskBeforeArchive() {
+    return Services.prefs.getBoolPref(PREF_BRANCH + "ask-before-archive", false);
+  }
+
   shouldSuggestInUrlbar() {
     return Services.prefs.getBoolPref(PREF_BRANCH + "urlbar-suggestions", true);
   }
@@ -750,6 +754,7 @@ class TabArchiveStore {
       }
       await this.#commit(this.entries, { workspaceSettings: next });
       this.#rescheduleTimer();
+      this.refreshPendingBuckets({ notifyNew: false });
     });
   }
 
@@ -998,9 +1003,22 @@ class TabArchiveStore {
     );
   }
 
+  refreshPendingBuckets({ notifyNew = false } = {}) {
+    for (const [win, hooks] of [...this.#windows]) {
+      if (win.closed || !hooks?.refreshPendingBucket) {
+        continue;
+      }
+      try {
+        hooks.refreshPendingBucket({ notifyNew });
+      } catch (e) {
+        console.error("Zen Tab Archive: failed to refresh pending bucket", e);
+      }
+    }
+  }
+
   /**
    * Runs one auto-archive pass across all registered normal windows (or a single workspace).
-   * Returns the total number of tabs archived.
+   * Returns the total number of tabs archived (or queued in pending bucket when ask-before-archive is on).
    *
    * @param {{ force?: boolean, workspaceId?: string|null }} [options]
    */
@@ -1023,6 +1041,7 @@ class TabArchiveStore {
       const skipAudible = this.shouldSkipAudible();
       const excludedDomains = this.getExcludedDomains();
       const excludedUrls = this.getExcludedUrls();
+      const askBeforeArchive = !force && this.shouldAskBeforeArchive();
       const showToast = force ? true : this.shouldShowAutoToast();
       const getThresholdMs = desc => {
         const wsId = desc?.workspaceId ?? null;
@@ -1048,6 +1067,7 @@ class TabArchiveStore {
             excludedDomains,
             excludedUrls,
             showToast,
+            askBeforeArchive,
           });
           if (entries?.length) {
             archivedCount += entries.length;
@@ -1084,7 +1104,16 @@ class TabArchiveStore {
         this.#rescheduleTimer();
         if (this.#startupDone && this.isAutoArchiveEnabled()) {
           this.runAutoArchiveSweep().catch(console.error);
+        } else {
+          this.refreshPendingBuckets({ notifyNew: false });
         }
+      } else if (
+        data === PREF_BRANCH + "ask-before-archive" ||
+        data === PREF_BRANCH + "excluded-domains" ||
+        data === PREF_BRANCH + "excluded-urls" ||
+        data === PREF_BRANCH + "skip-audible"
+      ) {
+        this.refreshPendingBuckets({ notifyNew: false });
       } else if (data === PREF_BRANCH + "retention") {
         // Don't immediately prune with a stale default when switching to "custom".
         const val = Services.prefs.getStringPref(data, "").trim().toLowerCase();

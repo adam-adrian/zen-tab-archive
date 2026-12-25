@@ -59,6 +59,38 @@
     "operator": "AND"
   },
   {
+    "property": "zen.tab-archive.ask-before-archive",
+    "label": "Ask before archiving (hold inactive tabs for review)",
+    "type": "checkbox",
+    "defaultValue": false,
+    "conditions": [
+      {
+        "if": {
+          "property": "zen.tab-archive.enabled",
+          "value": true
+        }
+      }
+    ]
+  },
+  {
+    "property": "zen.tab-archive.show-auto-toast",
+    "label": "Show toast notifications for auto-archive (Review when asking, Undo after archiving)",
+    "type": "checkbox",
+    "defaultValue": true,
+    "conditions": [
+      {
+        "if": {
+          "property": "zen.tab-archive.enabled",
+          "value": true
+        }
+      }
+    ]
+  },
+  {
+    "type": "separator",
+    "label": "Exclusions"
+  },
+  {
     "property": "zen.tab-archive.skip-audible",
     "label": "Don't auto-archive tabs playing audio or Picture-in-Picture",
     "type": "checkbox",
@@ -93,20 +125,6 @@
     "type": "string",
     "defaultValue": "",
     "placeholder": "https://docs.google.com/spreadsheets/*, https://github.com/org/repo",
-    "conditions": [
-      {
-        "if": {
-          "property": "zen.tab-archive.enabled",
-          "value": true
-        }
-      }
-    ]
-  },
-  {
-    "property": "zen.tab-archive.show-auto-toast",
-    "label": "Show toast notification with Undo when tabs are auto-archived",
-    "type": "checkbox",
-    "defaultValue": true,
     "conditions": [
       {
         "if": {

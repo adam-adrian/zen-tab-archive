@@ -24,11 +24,15 @@ const {
   ARCHIVE_RESTRICT_TOKEN,
   ARCHIVE_RESULT_SOURCE,
   MIN_ARCHIVE_AFTER_MS,
+  MS,
+  SNOOZE_DURATION_PRESETS,
   WORKSPACE_DURATION_PRESETS,
   computeAutoArchiveRemainingMs,
+  countPendingByWorkspace,
   formatDurationShort,
   getLastArchivedBatch,
   getSplitGroupPeers,
+  groupPendingDescriptors,
   groupRestoredSplitTabs,
   isBlankOrInternalUrl,
   isSafeIcon,
@@ -49,6 +53,7 @@ const RES = TabArchive.resourceURL;
 const PREF = TabArchive.prefBranch;
 const SECTION_ID = "archived";
 const TAB_EXCLUDED_KEY = "zen-tab-archive-excluded";
+const TAB_SNOOZE_KEY = "zen-tab-archive-snooze-until";
 const ZEN_ICONS = "chrome://browser/skin/zen-icons/";
 const XUL_NS = "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul";
 const HTML_NS = "http://www.w3.org/1999/xhtml";
@@ -59,7 +64,11 @@ const isPrivate = lazy.PrivateBrowsingUtils.isWindowPrivate(window);
 const fallbackAccessTime = new WeakMap();
 const archivingTabs = new WeakSet();
 const splitGroupKeys = new WeakMap();
+const notifiedPendingTabs = new WeakSet();
 let nextSplitGroupKey = 0;
+let pendingDescriptors = [];
+let pendingRefreshTimer = null;
+let pendingPanelController = null;
 
 const windowCleanups = [];
 let tornDown = false;
@@ -246,43 +255,66 @@ function allWindowTabs() {
   return [...new Set(source)];
 }
 
-async function toast(messageId, { button, ...options } = {}) {
+async function toast(messageId, { button, extraButtons, ...options } = {}) {
   try {
     const manager = window.gZenUIManager;
+    const wrapCommand = spec => async event => {
+      const action = event.currentTarget;
+      if (action.disabled) {
+        return;
+      }
+      action.disabled = true;
+      try {
+        await spec.command();
+        if (action.isConnected && !spec.keepToastOpen) {
+          manager.hideToast?.(messageId);
+        }
+      } catch {
+        action.disabled = false;
+        if (spec.errorToastId) {
+          toast(spec.errorToastId, { timeout: 4000 });
+        } else {
+          saveFailed();
+        }
+      }
+    };
+
     if (button) {
       options.button = {
         id: button.id,
-        command: async event => {
-          const action = event.currentTarget;
-          if (action.disabled) {
-            return;
-          }
-          action.disabled = true;
-          try {
-            await button.command();
-            if (action.isConnected) {
-              manager.hideToast?.(messageId);
-            }
-          } catch {
-            action.disabled = false;
-            if (button.errorToastId) {
-              toast(button.errorToastId, { timeout: 4000 });
-            } else {
-              saveFailed();
-            }
-          }
-        },
+        command: wrapCommand(button),
       };
     }
     const shown = manager?.showToast(messageId, options);
-    const action = document.querySelector(
-      `#zen-toast-container .zen-toast:has(label[data-l10n-id="${messageId}"]) > :is(button, toolbarbutton)`
+    const toastEl = document.querySelector(
+      `#zen-toast-container .zen-toast:has(label[data-l10n-id="${messageId}"])`
     );
+    const action = toastEl?.querySelector(":scope > :is(button, toolbarbutton)");
+    if (toastEl) {
+      for (const stale of toastEl.querySelectorAll(
+        ':scope > :is(button, toolbarbutton)[data-zen-tab-archive-extra="true"]'
+      )) {
+        stale.remove();
+      }
+    }
     if (action && button) {
       const label = button.labelId ?? "zen-tab-archive-toast-undo";
-      document.l10n.setAttributes(action, label);
+      document.l10n.setAttributes(action, label, button.l10nArgs);
     } else {
       action?.remove();
+    }
+    if (toastEl && Array.isArray(extraButtons) && extraButtons.length) {
+      for (const extra of extraButtons) {
+        const extraBtn = el("toolbarbutton", {
+          id: extra.id,
+          class: "zen-raised-button zen-squircle-before",
+          "data-zen-tab-archive-extra": "true",
+        });
+        document.l10n.setAttributes(extraBtn, extra.labelId, extra.l10nArgs);
+        extraBtn.addEventListener("command", wrapCommand(extra));
+        toastEl.appendChild(extraBtn);
+      }
+      toastEl.setAttribute("button", "true");
     }
     await shown;
   } catch (e) {
@@ -413,6 +445,123 @@ function setTabManuallyExcluded(tab, excluded) {
   }
 }
 
+function getTabSnoozedUntil(tab) {
+  if (!tab) {
+    return 0;
+  }
+  try {
+    const raw = SessionStore.getCustomTabValue(tab, TAB_SNOOZE_KEY);
+    if (!raw) {
+      return 0;
+    }
+    const ts = Number(raw);
+    return Number.isFinite(ts) && ts > 0 ? ts : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function setTabSnoozedUntil(tab, ts) {
+  if (!tab) {
+    return;
+  }
+  try {
+    if (Number.isFinite(ts) && ts > 0) {
+      SessionStore.setCustomTabValue(tab, TAB_SNOOZE_KEY, String(Math.round(ts)));
+    } else {
+      SessionStore.deleteCustomTabValue(tab, TAB_SNOOZE_KEY);
+    }
+  } catch (e) {
+    console.error("Zen Tab Archive: could not update tab snooze", e);
+  }
+}
+
+function expandTabsWithSplitPeers(tabs) {
+  const expanded = new Set();
+  for (const tab of tabs) {
+    if (!tab) {
+      continue;
+    }
+    const splitPeers = getLiveSplitGroupTabs(tab);
+    if (splitPeers.length >= 2) {
+      for (const peer of splitPeers) {
+        expanded.add(peer);
+      }
+    } else {
+      expanded.add(tab);
+    }
+  }
+  return [...expanded];
+}
+
+function snoozeTabs(tabs, durationMs, { showFeedback = false } = {}) {
+  const targets = expandTabsWithSplitPeers(tabs).filter(canManualArchive);
+  if (!targets.length || !Number.isFinite(durationMs) || durationMs <= 0) {
+    return 0;
+  }
+  const until = Date.now() + durationMs;
+  for (const tab of targets) {
+    setTabSnoozedUntil(tab, until);
+    notifiedPendingTabs.delete(tab);
+  }
+  refreshPendingBucket({ notifyNew: false });
+  if (showFeedback) {
+    toast("zen-tab-archive-toast-delayed", {
+      l10nArgs: { tabCount: targets.length, duration: formatDurationShort(durationMs) || "1h" },
+      timeout: 3000,
+    });
+  }
+  return targets.length;
+}
+
+function keepTabsOpen(tabs, { showFeedback = false } = {}) {
+  const targets = expandTabsWithSplitPeers(tabs).filter(canManualArchive);
+  if (!targets.length) {
+    return 0;
+  }
+  const now = Date.now();
+  for (const tab of targets) {
+    const wsId = tab.getAttribute("zen-workspace-id") || window.gZenWorkspaces?.activeWorkspace || "";
+    const threshold = TabArchive.getEffectiveThresholdMs(wsId) ?? TabArchive.getThresholdMs();
+    fallbackAccessTime.set(tab, now);
+    setTabSnoozedUntil(tab, now + threshold);
+    notifiedPendingTabs.delete(tab);
+  }
+  refreshPendingBucket({ notifyNew: false });
+  if (showFeedback) {
+    toast("zen-tab-archive-toast-kept", {
+      l10nArgs: { tabCount: targets.length },
+      timeout: 3000,
+    });
+  }
+  return targets.length;
+}
+
+async function promptCustomDelay(tabs) {
+  const [title, text] = await document.l10n.formatValues([
+    "zen-tab-archive-delay-custom-title",
+    "zen-tab-archive-delay-custom-prompt",
+  ]);
+  const input = { value: "2h" };
+  const ok = Services.prompt.prompt(
+    window,
+    title || "Delay Auto-Archive",
+    text || "Delay auto-archiving these tabs by (e.g. 30m, 2h, 1d):",
+    input,
+    null,
+    {}
+  );
+  if (!ok) {
+    return 0;
+  }
+  const parsed = parseDuration(input.value);
+  if (typeof parsed !== "number" || parsed < MIN_ARCHIVE_AFTER_MS) {
+    toast("zen-tab-archive-toast-invalid-duration", { timeout: 3500 });
+    return 0;
+  }
+  return snoozeTabs(tabs, parsed, { showFeedback: true });
+}
+
 function canExcludeTabFromAutoArchive(tab) {
   return (
     !isPrivate &&
@@ -510,6 +659,7 @@ function describeTab(tab, now, { thresholdMs = 0, getThresholdMs = null, skipAud
   const undiscardable = !!tab?.undiscardable;
   const zenModeActive = !!tab?.linkedBrowser?.zenModeActive;
   const excluded = isTabManuallyExcluded(tab);
+  const snoozedUntil = getTabSnoozedUntil(tab);
   const soundPlaying = !!(tab?.soundPlaying || tab?.hasAttribute("soundplaying"));
   const pictureInPicture = !!(tab?.pictureinpicture || tab?.hasAttribute("pictureinpicture"));
   const workspaceId = tab?.getAttribute?.("zen-workspace-id") || window.gZenWorkspaces?.activeWorkspace || "";
@@ -536,6 +686,7 @@ function describeTab(tab, now, { thresholdMs = 0, getThresholdMs = null, skipAud
     undiscardable ||
     zenModeActive ||
     excluded ||
+    (snoozedUntil > 0 && now < snoozedUntil) ||
     (skipAudible && (soundPlaying || pictureInPicture)) ||
     (effectiveThreshold > 0 && now - lastAccessed < effectiveThreshold);
 
@@ -572,6 +723,7 @@ function describeTab(tab, now, { thresholdMs = 0, getThresholdMs = null, skipAud
     undiscardable,
     zenModeActive,
     excluded,
+    snoozedUntil,
     soundPlaying,
     pictureInPicture,
     url,
@@ -876,6 +1028,9 @@ async function archiveReservedTabs(
 
   const toClose = finalTabs.filter((tab, index) => !finalEntries[index].copy && canCloseNow(tab));
   if (toClose.length) {
+    for (const tab of toClose) {
+      notifiedPendingTabs.delete(tab);
+    }
     gBrowser.removeTabs(toClose, {
       animate: reason === "manual",
       skipPermitUnload: true,
@@ -883,6 +1038,8 @@ async function archiveReservedTabs(
       closeWindowWithLastTab: false,
     });
   }
+
+  schedulePendingBucketRefresh();
 
   if (showToast) {
     const selectedIndex = finalTabs.indexOf(selected);
@@ -920,19 +1077,18 @@ async function archiveReservedTabs(
   return finalEntries;
 }
 
-async function scanAndArchive({
+function computePendingCandidates({
+  now = Date.now(),
   thresholdMs,
-  getThresholdMs,
-  skipAudible,
-  excludedDomains = [],
-  excludedUrls = [],
-  showToast,
-}) {
-  const now = Date.now();
+  getThresholdMs = desc => TabArchive.getEffectiveThresholdMs(desc.workspaceId),
+  skipAudible = TabArchive.shouldSkipAudible(),
+  excludedDomains = TabArchive.getExcludedDomains(),
+  excludedUrls = TabArchive.getExcludedUrls(),
+} = {}) {
   const descriptors = allWindowTabs().map(tab =>
     describeTab(tab, now, { thresholdMs, getThresholdMs, skipAudible })
   );
-  const candidates = selectAutoArchiveCandidates(descriptors, {
+  return selectAutoArchiveCandidates(descriptors, {
     now,
     thresholdMs,
     getThresholdMs,
@@ -940,6 +1096,183 @@ async function scanAndArchive({
     excludedDomains,
     excludedUrls,
   });
+}
+
+function clearPendingBucketUI() {
+  pendingDescriptors = [];
+  window.gZenUIManager?.hideToast?.("zen-tab-archive-toast-pending");
+  pendingPanelController?.close?.();
+  for (const section of document.querySelectorAll(".zen-workspace-pinned-tabs-section")) {
+    section.removeAttribute("zen-tab-archive-has-pending");
+    const btn = section.querySelector(".zen-tab-archive-pending-button");
+    if (btn) {
+      btn.hidden = true;
+      btn.removeAttribute("open");
+    }
+  }
+}
+
+function syncPendingSeparatorButtons(descriptors) {
+  const countsBySpace = countPendingByWorkspace(descriptors);
+  for (const section of document.querySelectorAll(
+    ".zen-workspace-pinned-tabs-section[zen-workspace-id]"
+  )) {
+    const wsId = section.getAttribute("zen-workspace-id") || "";
+    const count = countsBySpace.get(wsId) || 0;
+    const separator = section.querySelector(".pinned-tabs-container-separator");
+    if (!separator) {
+      continue;
+    }
+    let btn = separator.querySelector(".zen-tab-archive-pending-button");
+    if (count > 0) {
+      if (!btn) {
+        btn = el("toolbarbutton", {
+          class: "zen-tab-archive-pending-button",
+          "data-l10n-id": "zen-tab-archive-pending-button",
+          "data-l10n-args": JSON.stringify({ tabCount: count }),
+        });
+        btn.addEventListener("command", () => {
+          pendingPanelController?.toggle(btn, btn.dataset.workspaceId || "");
+        });
+        const clearBtn = separator.querySelector(".zen-workspace-close-unpinned-tabs-button");
+        if (clearBtn) {
+          separator.insertBefore(btn, clearBtn);
+        } else {
+          separator.appendChild(btn);
+        }
+      }
+      section.setAttribute("zen-tab-archive-has-pending", "true");
+      btn.hidden = false;
+      btn.dataset.workspaceId = wsId;
+      btn.dataset.count = String(count);
+      document.l10n.setAttributes(btn, "zen-tab-archive-pending-button", { tabCount: count });
+    } else {
+      section.removeAttribute("zen-tab-archive-has-pending");
+      if (btn) {
+        btn.hidden = true;
+        btn.removeAttribute("open");
+      }
+    }
+  }
+}
+
+function showPendingReadyToast(newlyPendingTabs) {
+  if (!newlyPendingTabs.length || !TabArchive.shouldShowAutoToast()) {
+    return;
+  }
+  const batchTabs = [...newlyPendingTabs];
+  toast("zen-tab-archive-toast-pending", {
+    l10nArgs: { tabCount: batchTabs.length },
+    timeout: 8000,
+    button: {
+      id: "zen-tab-archive-toast-pending-review",
+      labelId: "zen-tab-archive-toast-review",
+      command: () => {
+        pendingPanelController?.openFromToast();
+      },
+    },
+    extraButtons: [
+      {
+        id: "zen-tab-archive-toast-pending-delay",
+        labelId: "zen-tab-archive-toast-delay",
+        command: () => {
+          snoozeTabs(batchTabs, MS.h, { showFeedback: true });
+        },
+      },
+      {
+        id: "zen-tab-archive-toast-pending-keep",
+        labelId: "zen-tab-archive-toast-keep",
+        command: () => {
+          keepTabsOpen(batchTabs, { showFeedback: true });
+        },
+      },
+    ],
+  });
+}
+
+function refreshPendingBucket({ notifyNew = false, candidates = null } = {}) {
+  if (tornDown || isPrivate) {
+    return [];
+  }
+  if (!TabArchive.isAutoArchiveEnabled() || !TabArchive.shouldAskBeforeArchive()) {
+    clearPendingBucketUI();
+    return [];
+  }
+
+  const next = candidates ?? computePendingCandidates();
+  const nextTabSet = new Set(next.map(desc => desc.tab));
+  for (const prev of pendingDescriptors) {
+    if (!nextTabSet.has(prev.tab)) {
+      notifiedPendingTabs.delete(prev.tab);
+    }
+  }
+  pendingDescriptors = next;
+
+  syncPendingSeparatorButtons(pendingDescriptors);
+  pendingPanelController?.refreshIfOpen();
+
+  if (!pendingDescriptors.length) {
+    window.gZenUIManager?.hideToast?.("zen-tab-archive-toast-pending");
+    return [];
+  }
+
+  if (notifyNew) {
+    const newlyPending = [];
+    for (const desc of pendingDescriptors) {
+      if (!notifiedPendingTabs.has(desc.tab)) {
+        notifiedPendingTabs.add(desc.tab);
+        newlyPending.push(desc.tab);
+      }
+    }
+    if (newlyPending.length) {
+      showPendingReadyToast(newlyPending);
+    }
+  } else {
+    for (const desc of pendingDescriptors) {
+      notifiedPendingTabs.add(desc.tab);
+    }
+  }
+
+  return pendingDescriptors;
+}
+
+function schedulePendingBucketRefresh(delayMs = 150) {
+  if (tornDown || isPrivate) {
+    return;
+  }
+  if (pendingRefreshTimer) {
+    clearTimeout(pendingRefreshTimer);
+  }
+  pendingRefreshTimer = setTimeout(() => {
+    pendingRefreshTimer = null;
+    refreshPendingBucket({ notifyNew: false });
+  }, delayMs);
+}
+
+async function scanAndArchive({
+  thresholdMs,
+  getThresholdMs,
+  skipAudible,
+  excludedDomains = [],
+  excludedUrls = [],
+  showToast,
+  askBeforeArchive = false,
+}) {
+  const candidates = computePendingCandidates({
+    now: Date.now(),
+    thresholdMs,
+    getThresholdMs,
+    skipAudible,
+    excludedDomains,
+    excludedUrls,
+  });
+  if (askBeforeArchive) {
+    refreshPendingBucket({ notifyNew: showToast, candidates });
+    return [];
+  }
+  if (pendingDescriptors.length) {
+    clearPendingBucketUI();
+  }
   if (!candidates.length) {
     return [];
   }
@@ -1526,7 +1859,9 @@ function setupTabContextMenu() {
     const nextExcluded = !tabs.every(isTabManuallyExcluded);
     for (const tab of tabs) {
       setTabManuallyExcluded(tab, nextExcluded);
+      notifiedPendingTabs.delete(tab);
     }
+    refreshPendingBucket({ notifyNew: false });
     toast(
       nextExcluded
         ? "zen-tab-archive-toast-tab-excluded"
@@ -2571,15 +2906,591 @@ function loadStyles() {
   });
 }
 
+function setupPendingReviewPanel() {
+  const popupSet = document.getElementById("mainPopupSet");
+  if (!popupSet) {
+    return;
+  }
+
+  document.getElementById("zen-tab-archive-pending-panel")?.remove();
+  document.getElementById("zen-tab-archive-pending-delay-menu")?.remove();
+  document.getElementById("zen-tab-archive-pending-row-menu")?.remove();
+
+  let scopeMode = "space"; // "space" | "all"
+  let scopeWorkspaceId = "";
+  let currentAnchor = null;
+  let delayTargets = [];
+  let rowMenuItem = null;
+
+  const titleEl = el("html:span", {
+    class: "zen-tab-archive-pending-title",
+    "data-l10n-id": "zen-tab-archive-pending-panel-title",
+  });
+  const countBadgeEl = el("html:span", { class: "zen-tab-archive-pending-count" });
+
+  const scopeSpaceBtn = el("html:button", {
+    type: "button",
+    class: "zen-tab-archive-pending-scope-btn",
+  });
+  const scopeAllBtn = el("html:button", {
+    type: "button",
+    class: "zen-tab-archive-pending-scope-btn",
+  });
+  const scopeBar = el("html:div", { class: "zen-tab-archive-pending-scope", hidden: true }, [
+    scopeSpaceBtn,
+    scopeAllBtn,
+  ]);
+
+  const header = el("html:div", { class: "zen-tab-archive-pending-header" }, [
+    el("html:div", { class: "zen-tab-archive-pending-heading" }, [titleEl, countBadgeEl]),
+    scopeBar,
+  ]);
+
+  const listEl = el("html:div", { class: "zen-tab-archive-pending-list" });
+
+  const keepAllBtn = el("html:button", {
+    type: "button",
+    class: "zen-tab-archive-pending-footer-btn",
+    "data-l10n-id": "zen-tab-archive-pending-keep-all",
+  });
+  const delayAllBtn = el("html:button", {
+    type: "button",
+    class: "zen-tab-archive-pending-footer-btn",
+    "data-l10n-id": "zen-tab-archive-pending-delay-all",
+  });
+  const archiveAllBtn = el("html:button", {
+    type: "button",
+    class: "zen-tab-archive-pending-footer-btn primary",
+    "data-l10n-id": "zen-tab-archive-pending-archive-all",
+    "data-l10n-args": JSON.stringify({ tabCount: 0 }),
+  });
+
+  const footer = el("html:div", { class: "zen-tab-archive-pending-footer" }, [
+    el("html:div", { class: "zen-tab-archive-pending-footer-left" }, [keepAllBtn, delayAllBtn]),
+    archiveAllBtn,
+  ]);
+
+  const container = el("html:div", { class: "zen-tab-archive-pending-container" }, [
+    header,
+    listEl,
+    footer,
+  ]);
+
+  const panel = el(
+    "panel",
+    {
+      id: "zen-tab-archive-pending-panel",
+      type: "arrow",
+      flip: "slide",
+      noautofocus: "true",
+    },
+    [container]
+  );
+
+  const buildDelayMenuItems = () => [
+    ...SNOOZE_DURATION_PRESETS.map(preset =>
+      el("menuitem", {
+        label: formatDurationShort(parseDuration(preset)) || preset,
+        "data-delay-preset": preset,
+      })
+    ),
+    el("menuseparator"),
+    el("menuitem", {
+      "data-delay-custom": "true",
+      "data-l10n-id": "zen-tab-archive-workspace-custom",
+    }),
+  ];
+
+  const delayMenu = el(
+    "menupopup",
+    { id: "zen-tab-archive-pending-delay-menu" },
+    buildDelayMenuItems()
+  );
+
+  const rowDelayPopup = el("menupopup", {}, buildDelayMenuItems());
+  const rowMenu = el("menupopup", { id: "zen-tab-archive-pending-row-menu" }, [
+    el("menuitem", {
+      "data-action": "archive-now",
+      "data-l10n-id": "zen-tab-archive-pending-row-archive-now",
+    }),
+    el("menuitem", {
+      "data-action": "keep",
+      "data-l10n-id": "zen-tab-archive-pending-row-keep",
+    }),
+    el(
+      "menu",
+      {
+        "data-action": "delay-submenu",
+        "data-l10n-id": "zen-tab-archive-pending-row-delay",
+      },
+      [rowDelayPopup]
+    ),
+    el("menuitem", {
+      "data-action": "pin",
+      "data-l10n-id": "zen-tab-archive-pending-row-pin",
+    }),
+    el("menuseparator"),
+    el("menuitem", {
+      "data-action": "exclude-tab",
+      "data-l10n-id": "zen-tab-archive-pending-row-exclude-tab",
+    }),
+    el("menuitem", {
+      "data-action": "exclude-url",
+      "data-l10n-id": "zen-tab-archive-exclude-url",
+    }),
+    el("menuitem", {
+      "data-action": "exclude-domain",
+      "data-l10n-id": "zen-tab-archive-exclude-domain",
+      "data-l10n-args": JSON.stringify({ domain: "" }),
+    }),
+  ]);
+
+  popupSet.append(panel, delayMenu, rowMenu);
+
+  const visibleDescriptors = () => {
+    if (scopeMode === "all" || !scopeWorkspaceId) {
+      return pendingDescriptors;
+    }
+    return pendingDescriptors.filter(desc => desc.workspaceId === scopeWorkspaceId);
+  };
+
+  const handleDelayCommand = event => {
+    const preset = event.target.dataset.delayPreset;
+    if (preset) {
+      const ms = parseDuration(preset);
+      if (ms && delayTargets.length) {
+        snoozeTabs(delayTargets, ms, { showFeedback: true });
+      }
+      return true;
+    }
+    if (event.target.dataset.delayCustom) {
+      if (delayTargets.length) {
+        const targets = [...delayTargets];
+        panel.hidePopup();
+        promptCustomDelay(targets);
+      }
+      return true;
+    }
+    return false;
+  };
+
+  delayMenu.addEventListener("command", handleDelayCommand);
+
+  rowMenu.addEventListener("command", event => {
+    if (!rowMenuItem) {
+      return;
+    }
+    const tabs = rowMenuItem.descriptors.map(d => d.tab);
+    delayTargets = tabs;
+    if (handleDelayCommand(event)) {
+      return;
+    }
+    switch (event.target.dataset.action) {
+      case "archive-now":
+        archiveTabs(tabs, { reason: "manual", showToast: true });
+        break;
+      case "keep":
+        keepTabsOpen(tabs);
+        break;
+      case "pin":
+        if (tabs.length === 1 && tabs[0]?.isConnected && !tabs[0].pinned) {
+          gBrowser.pinTab(tabs[0]);
+          schedulePendingBucketRefresh(50);
+        }
+        break;
+      case "exclude-tab":
+        for (const tab of tabs) {
+          setTabManuallyExcluded(tab, true);
+          notifiedPendingTabs.delete(tab);
+        }
+        refreshPendingBucket({ notifyNew: false });
+        toast("zen-tab-archive-toast-tab-excluded", {
+          l10nArgs: { tabCount: tabs.length },
+          timeout: 3000,
+        });
+        break;
+      case "exclude-url":
+        if (tabs.length === 1) {
+          const res = TabArchive.toggleExcludedUrl(getTabUrlForExclusion(tabs[0]), "add");
+          if (res.changed) {
+            toast("zen-tab-archive-toast-url-excluded", { timeout: 3000 });
+          }
+        }
+        break;
+      case "exclude-domain":
+        if (tabs.length === 1) {
+          const res = TabArchive.toggleExcludedDomain(getTabUrlForExclusion(tabs[0]), "add");
+          if (res.changed && res.domain) {
+            toast("zen-tab-archive-toast-domain-excluded", {
+              l10nArgs: { domain: res.domain },
+              timeout: 3000,
+            });
+          }
+        }
+        break;
+    }
+  });
+
+  rowMenu.addEventListener("popuphidden", event => {
+    if (event.target === rowMenu) {
+      rowMenuItem = null;
+    }
+  });
+
+  scopeSpaceBtn.addEventListener("click", () => {
+    scopeMode = "space";
+    renderPanel();
+  });
+  scopeAllBtn.addEventListener("click", () => {
+    scopeMode = "all";
+    renderPanel();
+  });
+
+  keepAllBtn.addEventListener("click", () => {
+    const tabs = visibleDescriptors().map(d => d.tab);
+    if (tabs.length) {
+      keepTabsOpen(tabs, { showFeedback: true });
+    }
+  });
+
+  delayAllBtn.addEventListener("click", () => {
+    const tabs = visibleDescriptors().map(d => d.tab);
+    if (!tabs.length) {
+      return;
+    }
+    delayTargets = tabs;
+    delayMenu.openPopup(delayAllBtn, "before_start", 0, -4, false, false);
+  });
+
+  archiveAllBtn.addEventListener("click", async () => {
+    const tabs = visibleDescriptors().map(d => d.tab);
+    if (!tabs.length) {
+      return;
+    }
+    await archiveTabs(tabs, { reason: "manual", showToast: true });
+    refreshPendingBucket({ notifyNew: false });
+  });
+
+  panel.addEventListener("popuphidden", event => {
+    if (event.target !== panel) {
+      return;
+    }
+    currentAnchor?.removeAttribute("open");
+    currentAnchor = null;
+  });
+
+  const makeIconBtn = (icon, l10nId, onClick) => {
+    const btn = el(
+      "html:button",
+      {
+        type: "button",
+        class: "zen-tab-archive-pending-icon-btn",
+        "data-l10n-id": l10nId,
+      },
+      [el("html:img", { src: `${ZEN_ICONS}${icon}.svg`, alt: "" })]
+    );
+    btn.addEventListener("click", event => {
+      event.stopPropagation();
+      onClick(btn, event);
+    });
+    return btn;
+  };
+
+  function openRowMenu(item, anchorBtn) {
+    rowMenuItem = item;
+    const isSingle = item.descriptors.length === 1;
+    const pinItem = rowMenu.querySelector('[data-action="pin"]');
+    if (pinItem) {
+      pinItem.hidden = !isSingle;
+    }
+    const urlItem = rowMenu.querySelector('[data-action="exclude-url"]');
+    const domainItem = rowMenu.querySelector('[data-action="exclude-domain"]');
+    if (isSingle) {
+      const url = getTabUrlForExclusion(item.descriptors[0].tab);
+      const urlState = TabArchive.getUrlExclusionState(url);
+      const domainState = TabArchive.getDomainExclusionState(url);
+      if (urlItem) {
+        urlItem.hidden = !urlState.url || urlState.matched;
+      }
+      if (domainItem) {
+        domainItem.hidden = !domainState.domain || domainState.matched;
+        if (!domainItem.hidden) {
+          document.l10n.setAttributes(domainItem, "zen-tab-archive-exclude-domain", {
+            domain: domainState.domain,
+          });
+        }
+      }
+    } else {
+      if (urlItem) {
+        urlItem.hidden = true;
+      }
+      if (domainItem) {
+        domainItem.hidden = true;
+      }
+    }
+    rowMenu.openPopup(anchorBtn, "after_end", 0, 2, false, false);
+  }
+
+  function renderPanel() {
+    if (!pendingDescriptors.length) {
+      panel.hidePopup();
+      return;
+    }
+    const countsBySpace = countPendingByWorkspace(pendingDescriptors);
+    const spaceCount = scopeWorkspaceId ? countsBySpace.get(scopeWorkspaceId) || 0 : 0;
+    const totalCount = pendingDescriptors.length;
+    const hasOtherSpaces = totalCount > spaceCount;
+
+    if (scopeMode === "space" && spaceCount === 0 && totalCount > 0) {
+      scopeMode = "all";
+    }
+
+    scopeBar.hidden = !scopeWorkspaceId || !hasOtherSpaces || spaceCount === 0;
+    if (!scopeBar.hidden) {
+      document.l10n.setAttributes(scopeSpaceBtn, "zen-tab-archive-pending-scope-space", {
+        count: spaceCount,
+      });
+      document.l10n.setAttributes(scopeAllBtn, "zen-tab-archive-pending-scope-all", {
+        count: totalCount,
+      });
+      scopeSpaceBtn.classList.toggle("active", scopeMode === "space");
+      scopeAllBtn.classList.toggle("active", scopeMode === "all");
+    }
+
+    const shown = visibleDescriptors();
+    const groups = groupPendingDescriptors(shown);
+    countBadgeEl.textContent = String(shown.length);
+    document.l10n.setAttributes(archiveAllBtn, "zen-tab-archive-pending-archive-all", {
+      tabCount: shown.length,
+    });
+    const hasItems = shown.length > 0;
+    keepAllBtn.disabled = !hasItems;
+    delayAllBtn.disabled = !hasItems;
+    archiveAllBtn.disabled = !hasItems;
+
+    const allSpaces = new Map(spaces().map(space => [space.uuid, space]));
+    const rows = [];
+
+    for (const item of groups) {
+      const lead = item.descriptors[0];
+      const tabs = item.descriptors.map(d => d.tab);
+      const isSplit = item.type === "split";
+      const titleText = isSplit
+        ? item.descriptors.map(d => d.tab.zenStaticLabel || d.tab.label || d.url).join(" · ")
+        : lead.tab.zenStaticLabel || lead.tab.label || lead.url;
+      const image = lead.tab.getAttribute("image") || "";
+      const iconEl = el("html:img", {
+        class: "zen-tab-archive-pending-favicon",
+        src: safeIconUrl(image, lead.url),
+        alt: "",
+      });
+      iconEl.addEventListener("error", () => {
+        const fallback = `${ZEN_ICONS}selectable/globe.svg`;
+        if (iconEl.src !== fallback) {
+          iconEl.src = fallback;
+        }
+      });
+
+      const subParts = [];
+      subParts.push(el("html:span", { class: "zen-tab-archive-pending-host", text: hostOf(lead.url) }));
+      const idleAge = relativeAgeText(item.latestLastAccessed);
+      if (idleAge) {
+        subParts.push(el("html:span", { class: "zen-tab-archive-pending-sep", text: "·" }));
+        subParts.push(el("html:span", { class: "zen-tab-archive-pending-idle", text: idleAge }));
+      }
+      if (isSplit) {
+        subParts.push(el("html:span", { class: "zen-tab-archive-pending-sep", text: "·" }));
+        subParts.push(
+          el("html:span", {
+            class: "zen-tab-archive-split",
+            "data-l10n-id": "zen-tab-archive-library-split-badge",
+            "data-l10n-args": JSON.stringify({ count: item.descriptors.length }),
+          })
+        );
+      }
+      if (scopeMode === "all" && allSpaces.size > 1) {
+        const sp = allSpaces.get(item.workspaceId);
+        if (sp) {
+          const spIcon = sp.icon && !sp.icon.includes("/") ? `${sp.icon} ` : "";
+          subParts.push(el("html:span", { class: "zen-tab-archive-pending-sep", text: "·" }));
+          subParts.push(
+            el("html:span", {
+              class: "zen-tab-archive-pending-space",
+              text: `${spIcon}${sp.name}`,
+            })
+          );
+        }
+      }
+
+      const actions = [
+        makeIconBtn("check", "zen-tab-archive-pending-row-keep-tooltip", () => {
+          keepTabsOpen(tabs);
+        }),
+      ];
+      if (!isSplit) {
+        actions.push(
+          makeIconBtn("pin", "zen-tab-archive-pending-row-pin-tooltip", () => {
+            if (lead.tab?.isConnected && !lead.tab.pinned) {
+              gBrowser.pinTab(lead.tab);
+              schedulePendingBucketRefresh(50);
+            }
+          })
+        );
+      }
+      actions.push(
+        makeIconBtn("menu", "zen-tab-archive-pending-row-more-tooltip", btn => {
+          openRowMenu(item, btn);
+        })
+      );
+
+      const row = el("html:div", { class: "zen-tab-archive-pending-row", tabindex: "0" }, [
+        iconEl,
+        el("html:div", { class: "zen-tab-archive-pending-row-text" }, [
+          el("html:div", { class: "zen-tab-archive-pending-row-title", text: titleText }),
+          el("html:div", { class: "zen-tab-archive-pending-row-sub" }, subParts),
+        ]),
+        el("html:div", { class: "zen-tab-archive-pending-row-actions" }, actions),
+      ]);
+
+      row.addEventListener("click", () => {
+        panel.hidePopup();
+        selectTab(lead.tab);
+      });
+      row.addEventListener("keydown", event => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          panel.hidePopup();
+          selectTab(lead.tab);
+        }
+      });
+
+      rows.push(row);
+    }
+
+    listEl.replaceChildren(...rows);
+  }
+
+  function findActiveSeparatorButton() {
+    const activeWs = window.gZenWorkspaces?.activeWorkspace || "";
+    if (activeWs) {
+      const btn = document.querySelector(
+        `.zen-workspace-pinned-tabs-section[zen-workspace-id="${CSS.escape(activeWs)}"] .zen-tab-archive-pending-button:not([hidden])`
+      );
+      if (btn) {
+        return { btn, wsId: activeWs };
+      }
+    }
+    const anyBtn = document.querySelector(".zen-tab-archive-pending-button:not([hidden])");
+    return anyBtn ? { btn: anyBtn, wsId: anyBtn.dataset.workspaceId || "" } : null;
+  }
+
+  function open(anchor, workspaceId, { preferAll = false } = {}) {
+    refreshPendingBucket({ notifyNew: false });
+    if (!pendingDescriptors.length) {
+      return;
+    }
+    window.gZenUIManager?.hideToast?.("zen-tab-archive-toast-pending");
+    scopeWorkspaceId = workspaceId || window.gZenWorkspaces?.activeWorkspace || "";
+    const countsBySpace = countPendingByWorkspace(pendingDescriptors);
+    scopeMode =
+      preferAll || !scopeWorkspaceId || !(countsBySpace.get(scopeWorkspaceId) > 0)
+        ? "all"
+        : "space";
+    renderPanel();
+
+    currentAnchor?.removeAttribute("open");
+    currentAnchor = anchor?.isConnected ? anchor : null;
+    currentAnchor?.setAttribute("open", "true");
+
+    const target =
+      currentAnchor ||
+      document.getElementById("navigator-toolbox") ||
+      document.documentElement;
+    const position = currentAnchor ? "end_before" : "after_start";
+    panel.openPopup(target, position, 6, 0, false, false);
+  }
+
+  pendingPanelController = {
+    toggle(anchor, workspaceId) {
+      if (panel.state === "open" || panel.state === "showing") {
+        const sameAnchor = currentAnchor === anchor;
+        panel.hidePopup();
+        if (sameAnchor) {
+          return;
+        }
+      }
+      open(anchor, workspaceId);
+    },
+    openFromToast() {
+      const activeWs = window.gZenWorkspaces?.activeWorkspace || "";
+      const found = findActiveSeparatorButton();
+      const activeHasPending = pendingDescriptors.some(d => d.workspaceId === activeWs);
+      open(found?.btn ?? null, activeWs || found?.wsId || "", {
+        preferAll: !activeHasPending,
+      });
+    },
+    refreshIfOpen() {
+      if (panel.state === "open" || panel.state === "showing") {
+        renderPanel();
+      }
+    },
+    close() {
+      if (panel.state === "open" || panel.state === "showing") {
+        panel.hidePopup();
+      }
+    },
+  };
+
+  onCleanup(() => {
+    if (pendingRefreshTimer) {
+      clearTimeout(pendingRefreshTimer);
+      pendingRefreshTimer = null;
+    }
+    clearPendingBucketUI();
+    for (const btn of document.querySelectorAll(".zen-tab-archive-pending-button")) {
+      btn.remove();
+    }
+    pendingPanelController = null;
+    panel.remove();
+    delayMenu.remove();
+    rowMenu.remove();
+  });
+}
+
 function trackTabActivity() {
   const touch = event => {
     const tab = event.target;
     if (tab?.localName === "tab") {
       fallbackAccessTime.set(tab, Date.now());
+      if (getTabSnoozedUntil(tab) > 0) {
+        setTabSnoozedUntil(tab, 0);
+      }
+      notifiedPendingTabs.delete(tab);
+      if (TabArchive.shouldAskBeforeArchive()) {
+        schedulePendingBucketRefresh();
+      }
     }
   };
-  gBrowser.tabContainer?.addEventListener("TabSelect", touch);
-  onCleanup(() => gBrowser.tabContainer?.removeEventListener("TabSelect", touch));
+  const onTabStateChange = event => {
+    const tab = event.target;
+    if (tab?.localName === "tab") {
+      notifiedPendingTabs.delete(tab);
+      if (TabArchive.shouldAskBeforeArchive()) {
+        schedulePendingBucketRefresh();
+      }
+    }
+  };
+  const tc = gBrowser.tabContainer;
+  tc?.addEventListener("TabSelect", touch);
+  tc?.addEventListener("TabClose", onTabStateChange);
+  tc?.addEventListener("TabPinned", onTabStateChange);
+  tc?.addEventListener("TabUnpinned", onTabStateChange);
+  onCleanup(() => {
+    tc?.removeEventListener("TabSelect", touch);
+    tc?.removeEventListener("TabClose", onTabStateChange);
+    tc?.removeEventListener("TabPinned", onTabStateChange);
+    tc?.removeEventListener("TabUnpinned", onTabStateChange);
+  });
 }
 
 function step(name, fn) {
@@ -2691,6 +3602,7 @@ async function init() {
   document.l10n?.addResourceIds([{ path: "zen-tab-archive.ftl", optional: true }]);
   step("styles", loadStyles);
   step("activity tracking", trackTabActivity);
+  step("pending review panel", setupPendingReviewPanel);
   step("library", setupLibrarySection);
   step("urlbar search mode", setupUrlbarSearchMode);
   step("keys", setupCommandsAndKeys);
@@ -2718,8 +3630,12 @@ async function init() {
   TabArchive.registerWindow(window, {
     scanAndArchive,
     restoreEntries,
+    refreshPendingBucket,
   });
   TabArchive.startupDone();
+  if (TabArchive.isAutoArchiveEnabled() && TabArchive.shouldAskBeforeArchive()) {
+    refreshPendingBucket({ notifyNew: false });
+  }
 }
 
 if (!isPrivate) {
@@ -2737,6 +3653,8 @@ if (!isPrivate) {
     reopenLastArchivedTab,
     showArchivedTabs,
     openArchivedForSpace,
+    refreshPendingBucket,
+    openPendingReview: () => pendingPanelController?.openFromToast(),
     showRestoreFailedToast: () => toast("zen-tab-archive-toast-restore-failed", { timeout: 4000 }),
     sweepNow: (opts = { force: true }) => TabArchive.runAutoArchiveSweep(opts),
     teardown,

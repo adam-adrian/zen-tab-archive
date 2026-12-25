@@ -103,6 +103,24 @@ zen-tab-archive-row-menu-remove =
 
 zen-tab-archive-toast-undo =
     .label = Undo
+zen-tab-archive-toast-review =
+    .label = Review
+zen-tab-archive-toast-delay =
+    .label = Delay 1h
+zen-tab-archive-toast-keep =
+    .label = Keep
+zen-tab-archive-toast-pending = { $tabCount ->
+    [one] 1 inactive tab ready to archive
+   *[other] { $tabCount } inactive tabs ready to archive
+}
+zen-tab-archive-toast-delayed = { $tabCount ->
+    [one] Auto-archive delayed by { $duration }
+   *[other] Auto-archive delayed for { $tabCount } tabs by { $duration }
+}
+zen-tab-archive-toast-kept = { $tabCount ->
+    [one] Tab kept open
+   *[other] { $tabCount } tabs kept open
+}
 zen-tab-archive-toast-archived = { $tabCount ->
     [one] Tab archived
    *[other] { $tabCount } tabs archived
@@ -146,3 +164,37 @@ zen-tab-archive-one-off =
     .tooltiptext = Search archived tabs ({ $restrict })
     .aria-label = Search archived tabs ({ $restrict })
 zen-tab-archive-urlbar-action-search = Search archived tabs
+
+zen-tab-archive-pending-button =
+    .label = { $tabCount } to archive
+    .tooltiptext = { $tabCount ->
+        [one] Review 1 inactive tab ready to archive
+       *[other] Review { $tabCount } inactive tabs ready to archive
+    }
+zen-tab-archive-pending-panel-title = Ready to Archive
+zen-tab-archive-pending-scope-space = This Space ({ $count })
+zen-tab-archive-pending-scope-all = All Spaces ({ $count })
+zen-tab-archive-pending-keep-all = Keep All
+zen-tab-archive-pending-delay-all = Delay ▾
+zen-tab-archive-pending-archive-all = { $tabCount ->
+    [one] Archive (1)
+   *[other] Archive All ({ $tabCount })
+}
+zen-tab-archive-pending-row-archive-now =
+    .label = Archive Now
+zen-tab-archive-pending-row-keep =
+    .label = Keep Tab Open
+zen-tab-archive-pending-row-delay =
+    .label = Delay Auto-Archive
+zen-tab-archive-pending-row-pin =
+    .label = Pin Tab
+zen-tab-archive-pending-row-exclude-tab =
+    .label = Never Auto-Archive This Tab
+zen-tab-archive-pending-row-keep-tooltip =
+    .title = Keep tab open (reset timer)
+zen-tab-archive-pending-row-pin-tooltip =
+    .title = Pin tab
+zen-tab-archive-pending-row-more-tooltip =
+    .title = More actions
+zen-tab-archive-delay-custom-title = Delay Auto-Archive
+zen-tab-archive-delay-custom-prompt = Delay auto-archiving by (e.g. 30m, 2h, 1d):
