@@ -347,6 +347,213 @@ export function isUrlExcludedByDomain(url, patterns) {
 }
 
 /**
+ * Extracts a normalized domain from an http(s) URL for exclusion rules.
+ * Strips a leading "www." only when a multi-label domain remains (so
+ * "www.figma.com" becomes "figma.com" while "mail.google.com" stays exact).
+ *
+ * @param {unknown} url
+ * @returns {string|null}
+ */
+export function extractDomainForExclusion(url) {
+  if (typeof url !== "string" || !url) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  let host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) {
+    return null;
+  }
+  if (host.startsWith("www.")) {
+    const bare = host.slice(4);
+    if (bare.includes(".")) {
+      host = bare;
+    }
+  }
+  return host;
+}
+
+/**
+ * Normalizes an http(s) URL or trailing-* prefix pattern for URL exclusion rules.
+ *
+ * @param {unknown} raw
+ * @param {{ stripHash?: boolean }} [options]
+ * @returns {string|null}
+ */
+export function normalizeExclusionUrl(raw, { stripHash = false } = {}) {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  let cleaned = raw.trim();
+  if (!cleaned) {
+    return null;
+  }
+  const hasWildcard = cleaned.endsWith("*");
+  if (hasWildcard) {
+    cleaned = cleaned.slice(0, -1);
+    if (!cleaned) {
+      return null;
+    }
+  }
+  let inferredScheme = false;
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(cleaned)) {
+    cleaned = `https://${cleaned}`;
+    inferredScheme = true;
+  }
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host || (inferredScheme && host !== "localhost" && !host.includes("."))) {
+    return null;
+  }
+  if (stripHash) {
+    parsed.hash = "";
+  }
+  const normalized = parsed.href;
+  return hasWildcard ? `${normalized}*` : normalized;
+}
+
+/**
+ * Extracts the canonical hash-free http(s) URL for one-click "Exclude This URL".
+ *
+ * @param {unknown} url
+ * @returns {string|null}
+ */
+export function extractUrlForExclusion(url) {
+  return normalizeExclusionUrl(url, { stripHash: true });
+}
+
+/**
+ * Parses a comma/whitespace/newline-separated list of excluded http(s) URLs
+ * (with optional trailing `*` prefix wildcards). Preserves commas inside URLs
+ * (such as Google Maps coordinates) when entries are separated by whitespace,
+ * newlines, or `,<scheme>://`.
+ *
+ * @param {unknown} raw
+ * @returns {string[]} Normalized unique URL patterns
+ */
+export function parseUrlExclusionList(raw) {
+  const rawItems = Array.isArray(raw)
+    ? raw.filter(item => typeof item === "string")
+    : typeof raw === "string"
+      ? [raw]
+      : [];
+  const tokens = rawItems.flatMap(item =>
+    item
+      .split(/[\r\n\s]+/)
+      .flatMap(part => part.split(/,+(?=https?:\/\/)/i))
+      .map(part => part.replace(/^,+|,+$/g, ""))
+  );
+  const result = [];
+  const seen = new Set();
+  for (const token of tokens) {
+    const normalized = normalizeExclusionUrl(token);
+    if (!normalized || seen.has(normalized)) {
+      continue;
+    }
+    seen.add(normalized);
+    result.push(normalized);
+  }
+  return result;
+}
+
+/**
+ * Checks whether `url` matches any normalized pattern in `patterns`.
+ * Patterns without `#` match ignoring the target URL's hash fragment.
+ * Patterns ending with `*` match as a URL prefix.
+ *
+ * @param {unknown} url
+ * @param {string[]} patterns
+ * @returns {boolean}
+ */
+export function isUrlExcludedByUrlList(url, patterns) {
+  if (!Array.isArray(patterns) || !patterns.length || typeof url !== "string" || !url) {
+    return false;
+  }
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+  const full = parsed.href;
+  const noHash = `${parsed.origin}${parsed.pathname}${parsed.search}`;
+  return patterns.some(pattern => {
+    if (typeof pattern !== "string" || !pattern) {
+      return false;
+    }
+    if (pattern.endsWith("*")) {
+      const prefix = pattern.slice(0, -1);
+      if (!prefix) {
+        return false;
+      }
+      return prefix.includes("#") ? full.startsWith(prefix) : noHash.startsWith(prefix);
+    }
+    return pattern.includes("#") ? full === pattern : noHash === pattern;
+  });
+}
+
+/**
+ * Adds, removes, or toggles a normalized item in a serialized exclusion list.
+ *
+ * @param {unknown} raw
+ * @param {string} value
+ * @param {{ parse: (input: unknown) => string[], action?: "toggle"|"add"|"remove" }} options
+ * @returns {{ list: string[], serialized: string, item: string|null, present: boolean, changed: boolean }}
+ */
+export function updateExclusionList(raw, value, { parse, action = "toggle" }) {
+  const list = parse(raw);
+  const normalized = parse(value)[0] ?? null;
+  if (!normalized) {
+    return {
+      list,
+      serialized: list.join(", "),
+      item: null,
+      present: false,
+      changed: false,
+    };
+  }
+  const index = list.indexOf(normalized);
+  const exists = index >= 0;
+  let changed = false;
+  if (action === "add" || (action === "toggle" && !exists)) {
+    if (!exists) {
+      list.push(normalized);
+      changed = true;
+    }
+  } else if (action === "remove" || (action === "toggle" && exists)) {
+    if (exists) {
+      list.splice(index, 1);
+      changed = true;
+    }
+  }
+  return {
+    list,
+    serialized: list.join(", "),
+    item: normalized,
+    present: list.includes(normalized),
+    changed,
+  };
+}
+
+/**
  * Deduplicates archive entries by `(workspaceId, url)` when adding new entries,
  * replacing older existing copies with the fresh incoming entry while preserving
  * same-URL peers that belong to the same incoming split view.
@@ -540,12 +747,12 @@ export function isBlankOrInternalUrl(url) {
  * Checks whether a single tab descriptor passes all non-time auto-archive exclusions.
  *
  * @param {object} desc
- * @param {{ skipAudible?: boolean, excludedDomains?: string[] }} [options]
+ * @param {{ skipAudible?: boolean, excludedDomains?: string[], excludedUrls?: string[] }} [options]
  * @returns {boolean}
  */
 export function isTabAutoArchiveEligibleBase(
   desc,
-  { skipAudible = true, excludedDomains = [] } = {}
+  { skipAudible = true, excludedDomains = [], excludedUrls = [] } = {}
 ) {
   if (!desc || desc.isPrivate) {
     return false;
@@ -562,7 +769,8 @@ export function isTabAutoArchiveEligibleBase(
     desc.isGlance ||
     desc.isLiveFolderItem ||
     desc.undiscardable ||
-    desc.zenModeActive
+    desc.zenModeActive ||
+    desc.excluded
   ) {
     return false;
   }
@@ -573,6 +781,9 @@ export function isTabAutoArchiveEligibleBase(
     return false;
   }
   if (excludedDomains?.length && isUrlExcludedByDomain(desc.url, excludedDomains)) {
+    return false;
+  }
+  if (excludedUrls?.length && isUrlExcludedByUrlList(desc.url, excludedUrls)) {
     return false;
   }
   return Number.isFinite(desc.lastAccessed) && desc.lastAccessed > 0;

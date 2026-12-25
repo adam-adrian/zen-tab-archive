@@ -88,6 +88,21 @@
     ]
   },
   {
+    "property": "zen.tab-archive.excluded-urls",
+    "label": "Never auto-archive URLs (comma-separated, supports trailing *)",
+    "type": "string",
+    "defaultValue": "",
+    "placeholder": "https://docs.google.com/spreadsheets/*, https://github.com/org/repo",
+    "conditions": [
+      {
+        "if": {
+          "property": "zen.tab-archive.enabled",
+          "value": true
+        }
+      }
+    ]
+  },
+  {
     "property": "zen.tab-archive.show-auto-toast",
     "label": "Show toast notification with Undo when tabs are auto-archived",
     "type": "checkbox",

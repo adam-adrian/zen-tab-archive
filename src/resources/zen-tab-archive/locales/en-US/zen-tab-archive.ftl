@@ -29,6 +29,17 @@ zen-tab-archive-context-menu =
     }
 zen-tab-archive-context-split =
     .label = Archive Split View ({ $tabCount } Tabs)
+zen-tab-archive-context-exclude =
+    .label = Exclude from Auto-Archive
+zen-tab-archive-exclude-tab =
+    .label = { $tabCount ->
+        [one] This Tab
+       *[other] These { $tabCount } Tabs
+    }
+zen-tab-archive-exclude-url =
+    .label = This URL
+zen-tab-archive-exclude-domain =
+    .label = Domain ({ $domain })
 zen-tab-archive-context-undo =
     .label = { $tabCount ->
         [one] Reopen Last Archived Tab
@@ -112,6 +123,18 @@ zen-tab-archive-toast-failed = Could not save archived tabs
 zen-tab-archive-toast-restore-failed = Could not restore archived tab
 zen-tab-archive-toast-save-failed = Could not save archive changes
 zen-tab-archive-toast-load-failed = Could not load archived tabs
+zen-tab-archive-toast-tab-excluded = { $tabCount ->
+    [one] Tab excluded from auto-archive
+   *[other] { $tabCount } tabs excluded from auto-archive
+}
+zen-tab-archive-toast-tab-unexcluded = { $tabCount ->
+    [one] Auto-archive re-enabled for tab
+   *[other] Auto-archive re-enabled for { $tabCount } tabs
+}
+zen-tab-archive-toast-url-excluded = URL excluded from auto-archive
+zen-tab-archive-toast-url-unexcluded = URL removed from exclusion list
+zen-tab-archive-toast-domain-excluded = { $domain } excluded from auto-archive
+zen-tab-archive-toast-domain-unexcluded = { $domain } removed from exclusion list
 
 urlbar-search-mode-archived = Archived
 zen-tab-archive-urlbar-placeholder =

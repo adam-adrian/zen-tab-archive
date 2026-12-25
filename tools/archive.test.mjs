@@ -14,6 +14,8 @@ import {
   byArchivedAtDesc,
   computeAutoArchiveRemainingMs,
   dedupeArchiveEntries,
+  extractDomainForExclusion,
+  extractUrlForExclusion,
   formatDurationShort,
   getLastArchivedBatch,
   getSplitGroupPeers,
@@ -23,9 +25,12 @@ import {
   isSafeIcon,
   isTabEligibleForAutoArchive,
   isUrlExcludedByDomain,
+  isUrlExcludedByUrlList,
   matchArchivedEntriesForUrlbar,
+  normalizeExclusionUrl,
   parseDomainExclusionList,
   parseDuration,
+  parseUrlExclusionList,
   parseUrlbarArchiveQuery,
   patchUrlbarShared,
   pruneEntries,
@@ -33,6 +38,7 @@ import {
   resolveSpaceThresholdMs,
   safeIconUrl,
   selectAutoArchiveCandidates,
+  updateExclusionList,
   validEntry,
   validWorkspaceSetting,
   validWorkspaceSettings,
@@ -397,6 +403,12 @@ async function createStoreHarness(initialPrefs = {}) {
       },
       getBoolPref: (k, fb) => (prefs.has(k) ? Boolean(prefs.get(k)) : fb),
       getStringPref: (k, fb) => (prefs.has(k) ? String(prefs.get(k)) : fb),
+      setBoolPref: (k, v) => {
+        prefs.set(k, Boolean(v));
+      },
+      setStringPref: (k, v) => {
+        prefs.set(k, String(v));
+      },
     },
   };
 
@@ -1698,11 +1710,13 @@ test("deduplication, split-view metadata validation/grouping, and TabArchive sto
     );
 
     let receivedDomains = null;
+    let receivedUrls = null;
     let receivedRestoreOpts = null;
     const win = { closed: false };
     TabArchive.registerWindow(win, {
       async scanAndArchive(opts) {
         receivedDomains = opts.excludedDomains;
+        receivedUrls = opts.excludedUrls;
         return [];
       },
       async restoreEntries(entries, opts) {
@@ -1712,11 +1726,177 @@ test("deduplication, split-view metadata validation/grouping, and TabArchive sto
     });
     await TabArchive.runAutoArchiveSweep({ force: true });
     assert.deepEqual(receivedDomains, ["localhost", "mail.google.com"]);
+    assert.deepEqual(receivedUrls, []);
 
     await TabArchive.restore(["v3"], { window: win, restoreSplitViews: false });
     assert.equal(receivedRestoreOpts.restoreSplitViews, false);
     await TabArchive.restore(["v2"], { window: win });
     assert.equal(receivedRestoreOpts.restoreSplitViews, true);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("URL and per-tab exclusions handle wildcards, hashes, internal commas, split views, and store toggles", async () => {
+  // Domain extraction strips www. only on multi-label hosts
+  assert.equal(extractDomainForExclusion("https://www.figma.com/file/123"), "figma.com");
+  assert.equal(extractDomainForExclusion("https://mail.google.com/mail/u/0/"), "mail.google.com");
+  assert.equal(extractDomainForExclusion("https://www.com/"), "www.com");
+  assert.equal(extractDomainForExclusion("about:config"), null);
+
+  // URL normalization & parsing preserve internal commas (e.g. Google Maps) and wildcards
+  assert.equal(
+    normalizeExclusionUrl("github.com/adam-adrian/zen-tab-archive"),
+    "https://github.com/adam-adrian/zen-tab-archive"
+  );
+  assert.equal(
+    extractUrlForExclusion("https://example.com/docs/intro#section-2"),
+    "https://example.com/docs/intro"
+  );
+  assert.equal(normalizeExclusionUrl("not-a-domain"), null);
+  assert.equal(normalizeExclusionUrl("about:config"), null);
+
+  const parsedUrls = parseUrlExclusionList(
+    "https://www.google.com/maps/@-6.2,106.8,15z, https://docs.google.com/spreadsheets/*\n" +
+      "https://example.com/page,https://example.com/exact#tab2, https://example.com/page"
+  );
+  assert.deepEqual(parsedUrls, [
+    "https://www.google.com/maps/@-6.2,106.8,15z",
+    "https://docs.google.com/spreadsheets/*",
+    "https://example.com/page",
+    "https://example.com/exact#tab2",
+  ]);
+
+  assert.equal(
+    isUrlExcludedByUrlList("https://www.google.com/maps/@-6.2,106.8,15z", parsedUrls),
+    true
+  );
+  assert.equal(
+    isUrlExcludedByUrlList("https://docs.google.com/spreadsheets/d/abc/edit#gid=0", parsedUrls),
+    true
+  );
+  assert.equal(isUrlExcludedByUrlList("https://example.com/page#heading", parsedUrls), true);
+  assert.equal(isUrlExcludedByUrlList("https://example.com/page?x=1", parsedUrls), false);
+  assert.equal(isUrlExcludedByUrlList("https://example.com/exact#tab2", parsedUrls), true);
+  assert.equal(isUrlExcludedByUrlList("https://example.com/exact#tab1", parsedUrls), false);
+
+  // updateExclusionList toggle/add/remove
+  const added = updateExclusionList("", "https://example.com/a", {
+    parse: parseUrlExclusionList,
+    action: "toggle",
+  });
+  assert.equal(added.present, true);
+  assert.equal(added.changed, true);
+  assert.equal(added.serialized, "https://example.com/a");
+  const removed = updateExclusionList(added.serialized, "https://example.com/a", {
+    parse: parseUrlExclusionList,
+    action: "toggle",
+  });
+  assert.equal(removed.present, false);
+  assert.equal(removed.changed, true);
+  assert.equal(removed.serialized, "");
+
+  // Eligibility & split-view atomicity for per-tab exclusion and URL exclusion
+  const now = 1_700_000_000_000;
+  const old = now - 24 * MS.h;
+  const tabExcluded = makeTabDesc({ id: "tab-ex", excluded: true, lastAccessed: old });
+  const urlExcluded = makeTabDesc({
+    id: "url-ex",
+    url: "https://docs.google.com/spreadsheets/d/999/edit",
+    lastAccessed: old,
+  });
+  const normal = makeTabDesc({ id: "ok", url: "https://example.com/other", lastAccessed: old });
+  const splitProtected = makeTabDesc({
+    id: "sp-prot",
+    splitGroupId: "sg-prot",
+    excluded: true,
+    lastAccessed: old,
+  });
+  const splitPeer = makeTabDesc({
+    id: "sp-peer",
+    splitGroupId: "sg-prot",
+    url: "https://example.com/other-2",
+    lastAccessed: old,
+  });
+
+  const candidates = selectAutoArchiveCandidates(
+    [tabExcluded, urlExcluded, normal, splitProtected, splitPeer],
+    { now, thresholdMs: 12 * MS.h, excludedUrls: parsedUrls }
+  );
+  assert.deepEqual(
+    candidates.map(d => d.id),
+    ["ok"]
+  );
+  assert.equal(
+    computeAutoArchiveRemainingMs(splitPeer, [splitProtected, splitPeer], {
+      now,
+      thresholdMs: 12 * MS.h,
+      excludedUrls: parsedUrls,
+    }),
+    null
+  );
+
+  // Store integration: state helpers, toggles, and sweep forwarding
+  const h = await createStoreHarness({
+    "zen.tab-archive.excluded-domains": "google.com",
+    "zen.tab-archive.excluded-urls": "https://docs.google.com/spreadsheets/*",
+  });
+  try {
+    const { TabArchive } = h;
+    // Parent domain match vs exact domain match
+    assert.deepEqual(TabArchive.getDomainExclusionState("https://mail.google.com/mail"), {
+      domain: "mail.google.com",
+      exact: false,
+      matched: true,
+    });
+    assert.deepEqual(TabArchive.getDomainExclusionState("https://www.google.com/search"), {
+      domain: "google.com",
+      exact: true,
+      matched: true,
+    });
+    // Wildcard URL match vs exact URL match
+    assert.deepEqual(
+      TabArchive.getUrlExclusionState("https://docs.google.com/spreadsheets/d/1/edit"),
+      {
+        url: "https://docs.google.com/spreadsheets/d/1/edit",
+        exact: false,
+        matched: true,
+      }
+    );
+
+    const toggledUrl = TabArchive.toggleExcludedUrl("https://example.com/keep#anchor");
+    assert.deepEqual(toggledUrl, {
+      url: "https://example.com/keep",
+      excluded: true,
+      changed: true,
+    });
+    assert.deepEqual(TabArchive.getUrlExclusionState("https://example.com/keep#other"), {
+      url: "https://example.com/keep",
+      exact: true,
+      matched: true,
+    });
+
+    const toggledDomain = TabArchive.toggleExcludedDomain("https://www.figma.com/design/1");
+    assert.deepEqual(toggledDomain, { domain: "figma.com", excluded: true, changed: true });
+    assert.deepEqual(TabArchive.getExcludedDomains(), ["google.com", "figma.com"]);
+
+    let sweptUrls = null;
+    const win = { closed: false };
+    TabArchive.registerWindow(win, {
+      async scanAndArchive(opts) {
+        sweptUrls = opts.excludedUrls;
+        return [];
+      },
+    });
+    await TabArchive.runAutoArchiveSweep({ force: true });
+    assert.deepEqual(sweptUrls, [
+      "https://docs.google.com/spreadsheets/*",
+      "https://example.com/keep",
+    ]);
+
+    // Toggle off removes cleanly
+    assert.equal(TabArchive.toggleExcludedUrl("https://example.com/keep").excluded, false);
+    assert.equal(TabArchive.toggleExcludedDomain("https://www.figma.com/").excluded, false);
   } finally {
     await h.cleanup();
   }

@@ -16,16 +16,22 @@ import {
   URLBAR_MAX_SEARCH_MODE_RESULTS,
   byArchivedAtDesc,
   dedupeArchiveEntries,
+  extractDomainForExclusion,
+  extractUrlForExclusion,
   formatDurationShort,
   isSafeIcon,
+  isUrlExcludedByDomain,
+  isUrlExcludedByUrlList,
   matchArchivedEntriesForUrlbar,
   parseDomainExclusionList,
   parseDuration,
+  parseUrlExclusionList,
   parseUrlbarArchiveQuery,
   patchUrlbarShared,
   pruneEntries,
   resolveDurationMs,
   resolveSpaceThresholdMs,
+  updateExclusionList,
   validEntry,
   validWorkspaceSetting,
   validWorkspaceSettings,
@@ -148,6 +154,60 @@ class TabArchiveStore {
     return parseDomainExclusionList(
       Services.prefs.getStringPref(PREF_BRANCH + "excluded-domains", "")
     );
+  }
+
+  getExcludedUrls() {
+    return parseUrlExclusionList(
+      Services.prefs.getStringPref(PREF_BRANCH + "excluded-urls", "")
+    );
+  }
+
+  getDomainExclusionState(url) {
+    const domain = extractDomainForExclusion(url);
+    if (!domain) {
+      return { domain: null, exact: false, matched: false };
+    }
+    const domains = this.getExcludedDomains();
+    const exact = domains.includes(domain);
+    const matched = exact || isUrlExcludedByDomain(url, domains);
+    return { domain, exact, matched };
+  }
+
+  getUrlExclusionState(url) {
+    const normalized = extractUrlForExclusion(url);
+    if (!normalized) {
+      return { url: null, exact: false, matched: false };
+    }
+    const urls = this.getExcludedUrls();
+    const exact = urls.includes(normalized);
+    const matched = exact || isUrlExcludedByUrlList(url, urls);
+    return { url: normalized, exact, matched };
+  }
+
+  toggleExcludedDomain(urlOrDomain, action = "toggle") {
+    const target = extractDomainForExclusion(urlOrDomain) ?? urlOrDomain;
+    const raw = Services.prefs.getStringPref(PREF_BRANCH + "excluded-domains", "");
+    const result = updateExclusionList(raw, target, {
+      parse: parseDomainExclusionList,
+      action,
+    });
+    if (result.changed) {
+      Services.prefs.setStringPref(PREF_BRANCH + "excluded-domains", result.serialized);
+    }
+    return { domain: result.item, excluded: result.present, changed: result.changed };
+  }
+
+  toggleExcludedUrl(url, action = "toggle") {
+    const target = extractUrlForExclusion(url) ?? url;
+    const raw = Services.prefs.getStringPref(PREF_BRANCH + "excluded-urls", "");
+    const result = updateExclusionList(raw, target, {
+      parse: parseUrlExclusionList,
+      action,
+    });
+    if (result.changed) {
+      Services.prefs.setStringPref(PREF_BRANCH + "excluded-urls", result.serialized);
+    }
+    return { url: result.item, excluded: result.present, changed: result.changed };
   }
 
   shouldSelectOnRestore() {
@@ -962,6 +1022,7 @@ class TabArchiveStore {
       await this.load();
       const skipAudible = this.shouldSkipAudible();
       const excludedDomains = this.getExcludedDomains();
+      const excludedUrls = this.getExcludedUrls();
       const showToast = force ? true : this.shouldShowAutoToast();
       const getThresholdMs = desc => {
         const wsId = desc?.workspaceId ?? null;
@@ -985,6 +1046,7 @@ class TabArchiveStore {
             getThresholdMs,
             skipAudible,
             excludedDomains,
+            excludedUrls,
             showToast,
           });
           if (entries?.length) {
