@@ -65,6 +65,7 @@ const fallbackAccessTime = new WeakMap();
 const archivingTabs = new WeakSet();
 const splitGroupKeys = new WeakMap();
 const notifiedPendingTabs = new WeakSet();
+const seenPendingTabs = new WeakSet();
 let nextSplitGroupKey = 0;
 let pendingDescriptors = [];
 let pendingRefreshTimer = null;
@@ -503,6 +504,7 @@ function snoozeTabs(tabs, durationMs, { showFeedback = false } = {}) {
   for (const tab of targets) {
     setTabSnoozedUntil(tab, until);
     notifiedPendingTabs.delete(tab);
+    seenPendingTabs.delete(tab);
   }
   refreshPendingBucket({ notifyNew: false });
   if (showFeedback) {
@@ -526,6 +528,7 @@ function keepTabsOpen(tabs, { showFeedback = false } = {}) {
     fallbackAccessTime.set(tab, now);
     setTabSnoozedUntil(tab, now + threshold);
     notifiedPendingTabs.delete(tab);
+    seenPendingTabs.delete(tab);
   }
   refreshPendingBucket({ notifyNew: false });
   if (showFeedback) {
@@ -1030,6 +1033,7 @@ async function archiveReservedTabs(
   if (toClose.length) {
     for (const tab of toClose) {
       notifiedPendingTabs.delete(tab);
+      seenPendingTabs.delete(tab);
     }
     gBrowser.removeTabs(toClose, {
       animate: reason === "manual",
@@ -1114,11 +1118,18 @@ function clearPendingBucketUI() {
 
 function syncPendingSeparatorButtons(descriptors) {
   const countsBySpace = countPendingByWorkspace(descriptors);
+  const unseenSpaces = new Set();
+  for (const desc of descriptors) {
+    if (desc?.tab && !seenPendingTabs.has(desc.tab)) {
+      unseenSpaces.add(desc.workspaceId || "");
+    }
+  }
   for (const section of document.querySelectorAll(
     ".zen-workspace-pinned-tabs-section[zen-workspace-id]"
   )) {
     const wsId = section.getAttribute("zen-workspace-id") || "";
     const count = countsBySpace.get(wsId) || 0;
+    const hasUnseen = unseenSpaces.has(wsId);
     const separator = section.querySelector(".pinned-tabs-container-separator");
     if (!separator) {
       continue;
@@ -1131,6 +1142,11 @@ function syncPendingSeparatorButtons(descriptors) {
           src: `${ZEN_ICONS}selectable/inbox.svg`,
           alt: "",
         });
+        const iconDot = el("html:span", { class: "zen-tab-archive-pending-dot-icon" });
+        const iconWrap = el("html:span", { class: "zen-tab-archive-pending-icon-wrap" }, [
+          icon,
+          iconDot,
+        ]);
         const countEl = el("html:span", {
           class: "zen-tab-archive-pending-num",
           text: String(count),
@@ -1151,7 +1167,7 @@ function syncPendingSeparatorButtons(descriptors) {
             "data-l10n-id": "zen-tab-archive-pending-button",
             "data-l10n-args": JSON.stringify({ tabCount: count }),
           },
-          [icon, countEl, suffixEl]
+          [iconWrap, countEl, suffixEl]
         );
         btn.addEventListener("click", () => {
           pendingPanelController?.toggle(btn, btn.dataset.workspaceId || "");
@@ -1208,6 +1224,11 @@ function syncPendingSeparatorButtons(descriptors) {
       btn.hidden = false;
       btn.dataset.workspaceId = wsId;
       btn.dataset.count = String(count);
+      if (hasUnseen) {
+        btn.setAttribute("has-unseen", "true");
+      } else {
+        btn.removeAttribute("has-unseen");
+      }
       const countEl = btn.querySelector(".zen-tab-archive-pending-num");
       if (countEl) {
         countEl.textContent = String(count);
@@ -1219,6 +1240,7 @@ function syncPendingSeparatorButtons(descriptors) {
         btn.hidden = true;
         btn.removeAttribute("open");
         btn.removeAttribute("expanded");
+        btn.removeAttribute("has-unseen");
       }
     }
   }
@@ -1258,7 +1280,11 @@ function showPendingReadyToast(newlyPendingTabs) {
   });
 }
 
-function refreshPendingBucket({ notifyNew = false, candidates = null } = {}) {
+function refreshPendingBucket({
+  notifyNew = false,
+  candidates = null,
+  markAllSeen = false,
+} = {}) {
   if (tornDown || isPrivate) {
     return [];
   }
@@ -1272,9 +1298,16 @@ function refreshPendingBucket({ notifyNew = false, candidates = null } = {}) {
   for (const prev of pendingDescriptors) {
     if (!nextTabSet.has(prev.tab)) {
       notifiedPendingTabs.delete(prev.tab);
+      seenPendingTabs.delete(prev.tab);
     }
   }
   pendingDescriptors = next;
+
+  if (markAllSeen) {
+    for (const desc of pendingDescriptors) {
+      seenPendingTabs.add(desc.tab);
+    }
+  }
 
   syncPendingSeparatorButtons(pendingDescriptors);
   pendingPanelController?.refreshIfOpen();
@@ -1928,6 +1961,7 @@ function setupTabContextMenu() {
     for (const tab of tabs) {
       setTabManuallyExcluded(tab, nextExcluded);
       notifiedPendingTabs.delete(tab);
+      seenPendingTabs.delete(tab);
     }
     refreshPendingBucket({ notifyNew: false });
     toast(
@@ -2993,6 +3027,7 @@ function setupPendingReviewPanel() {
   let rowMenuItem = null;
   let rowMenuRow = null;
   const selectedTabs = new Set();
+  const panelUnseenTabs = new Set();
   let lastSelectedIndex = -1;
 
   const titleEl = el("html:span", {
@@ -3268,16 +3303,31 @@ function setupPendingReviewPanel() {
     renderPanel();
   });
 
+  const markVisiblePendingSeen = () => {
+    let changed = false;
+    for (const desc of visibleDescriptors()) {
+      if (desc?.tab && !seenPendingTabs.has(desc.tab)) {
+        seenPendingTabs.add(desc.tab);
+        changed = true;
+      }
+    }
+    if (changed) {
+      syncPendingSeparatorButtons(pendingDescriptors);
+    }
+  };
+
   scopeSpaceBtn.addEventListener("click", () => {
     scopeMode = "space";
     selectedTabs.clear();
     lastSelectedIndex = -1;
+    markVisiblePendingSeen();
     renderPanel();
   });
   scopeAllBtn.addEventListener("click", () => {
     scopeMode = "all";
     selectedTabs.clear();
     lastSelectedIndex = -1;
+    markVisiblePendingSeen();
     renderPanel();
   });
 
@@ -3333,6 +3383,7 @@ function setupPendingReviewPanel() {
     }
     currentAnchor = null;
     selectedTabs.clear();
+    panelUnseenTabs.clear();
     lastSelectedIndex = -1;
     if (!closingProgrammatically && stillHovered) {
       clearSuppressReopen();
@@ -3523,6 +3574,7 @@ function setupPendingReviewPanel() {
       const lead = item.descriptors[0];
       const tabs = item.descriptors.map(d => d.tab);
       const isSelected = tabs.every(tab => selectedTabs.has(tab));
+      const isUnseen = tabs.some(tab => panelUnseenTabs.has(tab));
       const isSplit = item.type === "split";
       const titleText = isSplit
         ? item.descriptors.map(d => d.tab.zenStaticLabel || d.tab.label || d.url).join(" · ")
@@ -3615,17 +3667,29 @@ function setupPendingReviewPanel() {
         })
       );
 
+      const titleRow = el("html:div", { class: "zen-tab-archive-pending-row-title-wrap" }, [
+        ...(isUnseen
+          ? [
+              el("html:span", {
+                class: "zen-tab-archive-pending-row-dot",
+                "data-l10n-id": "zen-tab-archive-pending-row-new",
+              }),
+            ]
+          : []),
+        el("html:div", { class: "zen-tab-archive-pending-row-title", text: titleText }),
+      ]);
+
       row = el(
         "html:div",
         {
-          class: `zen-tab-archive-pending-row${isSelected ? " selected" : ""}`,
+          class: `zen-tab-archive-pending-row${isSelected ? " selected" : ""}${isUnseen ? " unseen" : ""}`,
           tabindex: "0",
         },
         [
           checkbox,
           iconEl,
           el("html:div", { class: "zen-tab-archive-pending-row-text", title: rowTooltip }, [
-            el("html:div", { class: "zen-tab-archive-pending-row-title", text: titleText }),
+            titleRow,
             el("html:div", { class: "zen-tab-archive-pending-row-sub" }, subParts),
           ]),
           el("html:div", { class: "zen-tab-archive-pending-row-actions" }, actions),
@@ -3687,6 +3751,13 @@ function setupPendingReviewPanel() {
       preferAll || !scopeWorkspaceId || !(countsBySpace.get(scopeWorkspaceId) > 0)
         ? "all"
         : "space";
+    panelUnseenTabs.clear();
+    for (const desc of pendingDescriptors) {
+      if (desc?.tab && !seenPendingTabs.has(desc.tab)) {
+        panelUnseenTabs.add(desc.tab);
+      }
+    }
+    markVisiblePendingSeen();
     renderPanel();
 
     currentAnchor?.removeAttribute("open");
@@ -3766,6 +3837,7 @@ function trackTabActivity() {
         setTabSnoozedUntil(tab, 0);
       }
       notifiedPendingTabs.delete(tab);
+      seenPendingTabs.delete(tab);
       if (TabArchive.shouldAskBeforeArchive()) {
         schedulePendingBucketRefresh();
       }
@@ -3775,6 +3847,7 @@ function trackTabActivity() {
     const tab = event.target;
     if (tab?.localName === "tab") {
       notifiedPendingTabs.delete(tab);
+      seenPendingTabs.delete(tab);
       if (TabArchive.shouldAskBeforeArchive()) {
         schedulePendingBucketRefresh();
       }
@@ -3934,7 +4007,8 @@ async function init() {
   });
   TabArchive.startupDone();
   if (TabArchive.isAutoArchiveEnabled() && TabArchive.shouldAskBeforeArchive()) {
-    refreshPendingBucket({ notifyNew: false });
+    // Stay calm on startup: pre-existing pending tabs don't light up the new-item dot.
+    refreshPendingBucket({ notifyNew: false, markAllSeen: true });
   }
 }
 
