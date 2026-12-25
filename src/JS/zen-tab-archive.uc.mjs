@@ -1126,31 +1126,96 @@ function syncPendingSeparatorButtons(descriptors) {
     let btn = separator.querySelector(".zen-tab-archive-pending-button");
     if (count > 0) {
       if (!btn) {
-        btn = el("toolbarbutton", {
-          class: "zen-tab-archive-pending-button",
-          "data-l10n-id": "zen-tab-archive-pending-button",
-          "data-l10n-args": JSON.stringify({ tabCount: count }),
+        const icon = el("html:img", {
+          class: "zen-tab-archive-pending-icon",
+          src: `${ZEN_ICONS}selectable/inbox.svg`,
+          alt: "",
         });
-        btn.addEventListener("command", () => {
+        const countEl = el("html:span", {
+          class: "zen-tab-archive-pending-num",
+          text: String(count),
+        });
+        const suffixInner = el("html:span", {
+          class: "zen-tab-archive-pending-suffix-inner",
+          "data-l10n-id": "zen-tab-archive-pending-button-suffix",
+        });
+        const suffixClip = el("html:span", { class: "zen-tab-archive-pending-suffix-clip" }, [
+          suffixInner,
+        ]);
+        const suffixEl = el("html:span", { class: "zen-tab-archive-pending-suffix" }, [suffixClip]);
+        btn = el(
+          "html:button",
+          {
+            type: "button",
+            class: "zen-tab-archive-pending-button",
+            "data-l10n-id": "zen-tab-archive-pending-button",
+            "data-l10n-args": JSON.stringify({ tabCount: count }),
+          },
+          [icon, countEl, suffixEl]
+        );
+        btn.addEventListener("click", () => {
           pendingPanelController?.toggle(btn, btn.dataset.workspaceId || "");
         });
-        const clearBtn = separator.querySelector(".zen-workspace-close-unpinned-tabs-button");
-        if (clearBtn) {
-          separator.insertBefore(btn, clearBtn);
-        } else {
-          separator.appendChild(btn);
-        }
+
+        let hoverTimer = null;
+        const clearHoverTimer = () => {
+          if (hoverTimer) {
+            clearTimeout(hoverTimer);
+            hoverTimer = null;
+          }
+        };
+        const onSeparatorLeave = () => {
+          clearHoverTimer();
+          btn.removeAttribute("expanded");
+        };
+        btn.addEventListener("mouseenter", () => {
+          clearHoverTimer();
+          if (btn.hasAttribute("expanded")) {
+            return;
+          }
+          const delay = Math.max(0, Services.prefs.getIntPref("ui.tooltip.delay_ms", 500));
+          hoverTimer = setTimeout(() => {
+            hoverTimer = null;
+            if (btn.isConnected && btn.matches(":hover")) {
+              btn.setAttribute("expanded", "true");
+            }
+          }, delay);
+        });
+        btn.addEventListener("mouseleave", event => {
+          clearHoverTimer();
+          if (!btn.hasAttribute("expanded")) {
+            return;
+          }
+          // Hold expanded state while pointer stays in the separator (e.g. moving
+          // to Zen's Clear button) so Clear doesn't jump away from the cursor.
+          if (event.relatedTarget && separator.contains(event.relatedTarget)) {
+            return;
+          }
+          btn.removeAttribute("expanded");
+        });
+        separator.addEventListener("mouseleave", onSeparatorLeave);
+        onCleanup(() => {
+          clearHoverTimer();
+          separator.removeEventListener("mouseleave", onSeparatorLeave);
+        });
+
+        separator.appendChild(btn);
       }
       section.setAttribute("zen-tab-archive-has-pending", "true");
       btn.hidden = false;
       btn.dataset.workspaceId = wsId;
       btn.dataset.count = String(count);
+      const countEl = btn.querySelector(".zen-tab-archive-pending-num");
+      if (countEl) {
+        countEl.textContent = String(count);
+      }
       document.l10n.setAttributes(btn, "zen-tab-archive-pending-button", { tabCount: count });
     } else {
       section.removeAttribute("zen-tab-archive-has-pending");
       if (btn) {
         btn.hidden = true;
         btn.removeAttribute("open");
+        btn.removeAttribute("expanded");
       }
     }
   }
@@ -2919,6 +2984,8 @@ function setupPendingReviewPanel() {
   let scopeMode = "space"; // "space" | "all"
   let scopeWorkspaceId = "";
   let currentAnchor = null;
+  let suppressReopenAnchor = null;
+  let suppressReopenTimer = null;
   let delayTargets = [];
   let rowMenuItem = null;
 
@@ -3171,12 +3238,37 @@ function setupPendingReviewPanel() {
     refreshPendingBucket({ notifyNew: false });
   });
 
+  const clearSuppressReopen = () => {
+    suppressReopenAnchor = null;
+    if (suppressReopenTimer) {
+      clearTimeout(suppressReopenTimer);
+      suppressReopenTimer = null;
+    }
+  };
+
+  let closingProgrammatically = false;
+
   panel.addEventListener("popuphidden", event => {
     if (event.target !== panel) {
       return;
     }
-    currentAnchor?.removeAttribute("open");
+    const prevAnchor = currentAnchor;
+    const stillHovered = !!prevAnchor?.matches?.(":hover");
+    prevAnchor?.removeAttribute("open");
     currentAnchor = null;
+    if (!closingProgrammatically && stillHovered) {
+      clearSuppressReopen();
+      suppressReopenAnchor = prevAnchor;
+      window.addEventListener(
+        "mouseup",
+        () => {
+          setTimeout(clearSuppressReopen, 0);
+        },
+        { once: true, capture: true }
+      );
+      suppressReopenTimer = setTimeout(clearSuppressReopen, 1500);
+    }
+    closingProgrammatically = false;
   });
 
   const makeIconBtn = (icon, l10nId, onClick) => {
@@ -3406,14 +3498,19 @@ function setupPendingReviewPanel() {
       currentAnchor ||
       document.getElementById("navigator-toolbox") ||
       document.documentElement;
-    const position = currentAnchor ? "end_before" : "after_start";
-    panel.openPopup(target, position, 6, 0, false, false);
+    panel.openPopup(target, "after_start", 0, 4, false, false);
   }
 
   pendingPanelController = {
     toggle(anchor, workspaceId) {
+      if (suppressReopenAnchor && suppressReopenAnchor === anchor) {
+        clearSuppressReopen();
+        return;
+      }
+      clearSuppressReopen();
       if (panel.state === "open" || panel.state === "showing") {
         const sameAnchor = currentAnchor === anchor;
+        closingProgrammatically = true;
         panel.hidePopup();
         if (sameAnchor) {
           return;
@@ -3422,6 +3519,7 @@ function setupPendingReviewPanel() {
       open(anchor, workspaceId);
     },
     openFromToast() {
+      clearSuppressReopen();
       const activeWs = window.gZenWorkspaces?.activeWorkspace || "";
       const found = findActiveSeparatorButton();
       const activeHasPending = pendingDescriptors.some(d => d.workspaceId === activeWs);
@@ -3435,13 +3533,16 @@ function setupPendingReviewPanel() {
       }
     },
     close() {
+      clearSuppressReopen();
       if (panel.state === "open" || panel.state === "showing") {
+        closingProgrammatically = true;
         panel.hidePopup();
       }
     },
   };
 
   onCleanup(() => {
+    clearSuppressReopen();
     if (pendingRefreshTimer) {
       clearTimeout(pendingRefreshTimer);
       pendingRefreshTimer = null;

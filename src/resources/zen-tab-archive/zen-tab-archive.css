@@ -338,65 +338,111 @@ menuitem[data-l10n-id="zen-tab-archive-library-clear-matching"] {
   opacity: 1;
 }
 
-.pinned-tabs-container-separator > toolbarbutton.zen-tab-archive-pending-button {
+:root:not([zen-sidebar-expanded="true"])
+  .zen-workspace-pinned-tabs-section[zen-tab-archive-has-pending="true"]
+  > .pinned-tabs-container-separator
+  > toolbarseparator {
+  display: none;
+}
+
+.pinned-tabs-container-separator > button.zen-tab-archive-pending-button {
   appearance: none;
   display: inline-flex;
   align-items: center;
   flex: none;
-  pointer-events: auto !important;
-  background: color-mix(in srgb, var(--zen-primary-color, currentColor) 14%, transparent) !important;
-  border-radius: 999px;
-  padding: 2px 7px !important;
-  margin-inline: 4px 2px;
-  height: 18px;
-  min-height: 18px;
+  border: none;
+  background: transparent;
+  padding: 0 var(--zen-space-4) 0 var(--zen-space-8);
+  margin: 0;
+  height: 100%;
+  font: inherit;
   font-size: var(--zen-font-size-10);
-  font-weight: 600;
+  font-weight: var(--zen-font-weight-medium);
   font-variant-numeric: tabular-nums;
+  line-height: normal;
   color: inherit;
-  list-style-image: url("chrome://browser/skin/zen-icons/save.svg");
-  -moz-context-properties: fill, fill-opacity;
-  fill: currentColor;
-  gap: 4px;
-  transition: background-color 0.15s ease, opacity 0.15s ease;
+  opacity: var(--zen-opacity-50);
+  cursor: pointer;
+  transition: opacity 0.15s;
 
   &[hidden] {
-    display: none !important;
+    display: none;
   }
 
-  & .toolbarbutton-icon,
-  & .toolbarbutton-text {
-    opacity: 0.82 !important;
+  & .zen-tab-archive-pending-icon {
+    width: var(--zen-size-10);
+    height: var(--zen-size-10);
+    flex: none;
+    margin-inline-end: var(--zen-space-4);
+    -moz-context-properties: fill, fill-opacity;
+    fill: currentColor;
+    transform: translateY(0);
+    transition: transform 0.15s ease-in-out;
   }
 
-  & .toolbarbutton-icon {
-    width: 11px;
-    height: 11px;
+  & .zen-tab-archive-pending-num {
+    flex: none;
   }
 
-  &:is(:hover, [open="true"]) {
-    background: color-mix(in srgb, var(--zen-primary-color, currentColor) 24%, transparent) !important;
+  & .zen-tab-archive-pending-suffix {
+    display: inline-grid;
+    grid-template-columns: 0fr;
+    transition: grid-template-columns 0.15s ease-in-out;
+  }
 
-    & .toolbarbutton-icon,
-    & .toolbarbutton-text {
-      opacity: 1 !important;
+  & .zen-tab-archive-pending-suffix-clip {
+    overflow: hidden;
+    min-width: 0;
+    white-space: nowrap;
+  }
+
+  & .zen-tab-archive-pending-suffix-inner {
+    display: inline-block;
+    padding-inline-start: 3px;
+    opacity: 0;
+    transform: translateX(-4px);
+    transition:
+      opacity 0.15s ease-in-out,
+      transform 0.15s ease-in-out;
+  }
+
+  &:is(:hover, :focus-visible, [open="true"]) {
+    opacity: 1;
+  }
+
+  &:active:hover .zen-tab-archive-pending-icon {
+    transform: translateY(2px);
+  }
+
+  &:focus-visible {
+    outline: 1.5px solid var(--zen-accent-button-color, Highlight);
+    outline-offset: -2px;
+    border-radius: 4px;
+  }
+
+  :root[zen-sidebar-expanded="true"] &:is([expanded="true"], :focus-visible) {
+    & .zen-tab-archive-pending-suffix {
+      grid-template-columns: 1fr;
+    }
+
+    & .zen-tab-archive-pending-suffix-inner {
+      opacity: 1;
+      transform: translateX(0);
     }
   }
 
   :root:not([zen-sidebar-expanded="true"]) & {
-    display: inline-flex !important;
     margin-inline: auto;
-    padding: 2px 5px !important;
+    padding-inline: var(--zen-space-4);
+  }
 
-    & .toolbarbutton-text {
-      display: none;
-    }
+  @media (prefers-reduced-motion: reduce) {
+    transition: none;
 
-    &::after {
-      content: attr(data-count);
-      font-size: var(--zen-font-size-10);
-      font-weight: 600;
-      line-height: 1;
+    & .zen-tab-archive-pending-icon,
+    & .zen-tab-archive-pending-suffix,
+    & .zen-tab-archive-pending-suffix-inner {
+      transition: none;
     }
   }
 }

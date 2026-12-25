@@ -166,11 +166,15 @@ zen-tab-archive-one-off =
 zen-tab-archive-urlbar-action-search = Search archived tabs
 
 zen-tab-archive-pending-button =
-    .label = { $tabCount } to archive
-    .tooltiptext = { $tabCount ->
+    .title = { $tabCount ->
         [one] Review 1 inactive tab ready to archive
        *[other] Review { $tabCount } inactive tabs ready to archive
     }
+    .aria-label = { $tabCount ->
+        [one] 1 tab ready to archive
+       *[other] { $tabCount } tabs ready to archive
+    }
+zen-tab-archive-pending-button-suffix = to archive
 zen-tab-archive-pending-panel-title = Ready to Archive
 zen-tab-archive-pending-scope-space = This Space ({ $count })
 zen-tab-archive-pending-scope-all = All Spaces ({ $count })
