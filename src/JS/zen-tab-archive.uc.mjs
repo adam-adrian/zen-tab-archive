@@ -1166,24 +1166,27 @@ function syncPendingSeparatorButtons(descriptors) {
         };
         const onSeparatorLeave = () => {
           clearHoverTimer();
+          if (btn.hasAttribute("open")) {
+            return;
+          }
           btn.removeAttribute("expanded");
         };
         btn.addEventListener("mouseenter", () => {
           clearHoverTimer();
-          if (btn.hasAttribute("expanded")) {
+          if (btn.hasAttribute("expanded") || btn.hasAttribute("open")) {
             return;
           }
           const delay = Math.max(0, Services.prefs.getIntPref("ui.tooltip.delay_ms", 500));
           hoverTimer = setTimeout(() => {
             hoverTimer = null;
-            if (btn.isConnected && btn.matches(":hover")) {
+            if (btn.isConnected && btn.matches(":hover") && !btn.hasAttribute("open")) {
               btn.setAttribute("expanded", "true");
             }
           }, delay);
         });
         btn.addEventListener("mouseleave", event => {
           clearHoverTimer();
-          if (!btn.hasAttribute("expanded")) {
+          if (!btn.hasAttribute("expanded") || btn.hasAttribute("open")) {
             return;
           }
           // Hold expanded state while pointer stays in the separator (e.g. moving
@@ -2988,6 +2991,9 @@ function setupPendingReviewPanel() {
   let suppressReopenTimer = null;
   let delayTargets = [];
   let rowMenuItem = null;
+  let rowMenuRow = null;
+  const selectedTabs = new Set();
+  let lastSelectedIndex = -1;
 
   const titleEl = el("html:span", {
     class: "zen-tab-archive-pending-title",
@@ -3013,6 +3019,31 @@ function setupPendingReviewPanel() {
     scopeBar,
   ]);
 
+  const selectAllCheck = el("html:input", {
+    type: "checkbox",
+    class: "zen-tab-archive-pending-check zen-tab-archive-pending-select-all",
+  });
+  const selectAllLabel = el("html:span", {
+    class: "zen-tab-archive-pending-select-all-label",
+    "data-l10n-id": "zen-tab-archive-pending-select-all-label",
+  });
+  const selectAllWrap = el(
+    "html:label",
+    {
+      class: "zen-tab-archive-pending-select-all-wrap",
+      "data-l10n-id": "zen-tab-archive-pending-select-all",
+    },
+    [selectAllCheck, selectAllLabel]
+  );
+  const selectedStatusEl = el("html:span", {
+    class: "zen-tab-archive-pending-selected-status",
+    hidden: true,
+  });
+  const listBar = el("html:div", { class: "zen-tab-archive-pending-list-bar" }, [
+    selectAllWrap,
+    selectedStatusEl,
+  ]);
+
   const listEl = el("html:div", { class: "zen-tab-archive-pending-list" });
 
   const keepAllBtn = el("html:button", {
@@ -3020,11 +3051,22 @@ function setupPendingReviewPanel() {
     class: "zen-tab-archive-pending-footer-btn",
     "data-l10n-id": "zen-tab-archive-pending-keep-all",
   });
-  const delayAllBtn = el("html:button", {
-    type: "button",
-    class: "zen-tab-archive-pending-footer-btn",
-    "data-l10n-id": "zen-tab-archive-pending-delay-all",
-  });
+  const delayAllBtn = el(
+    "html:button",
+    {
+      type: "button",
+      class: "zen-tab-archive-pending-footer-btn zen-tab-archive-pending-delay-btn",
+      "data-l10n-id": "zen-tab-archive-pending-delay-all",
+    },
+    [
+      el("html:span", { "data-l10n-id": "zen-tab-archive-pending-delay-all-label" }),
+      el("html:img", {
+        class: "zen-tab-archive-pending-btn-chevron",
+        src: `${ZEN_ICONS}arrow-down.svg`,
+        alt: "",
+      }),
+    ]
+  );
   const archiveAllBtn = el("html:button", {
     type: "button",
     class: "zen-tab-archive-pending-footer-btn primary",
@@ -3039,6 +3081,7 @@ function setupPendingReviewPanel() {
 
   const container = el("html:div", { class: "zen-tab-archive-pending-container" }, [
     header,
+    listBar,
     listEl,
     footer,
   ]);
@@ -3121,6 +3164,12 @@ function setupPendingReviewPanel() {
     return pendingDescriptors.filter(desc => desc.workspaceId === scopeWorkspaceId);
   };
 
+  const activeTargetTabs = () => {
+    const shownTabs = visibleDescriptors().map(d => d.tab);
+    const chosen = shownTabs.filter(tab => selectedTabs.has(tab));
+    return chosen.length ? chosen : shownTabs;
+  };
+
   const handleDelayCommand = event => {
     const preset = event.target.dataset.delayPreset;
     if (preset) {
@@ -3200,28 +3249,49 @@ function setupPendingReviewPanel() {
 
   rowMenu.addEventListener("popuphidden", event => {
     if (event.target === rowMenu) {
+      rowMenuRow?.removeAttribute("menu-open");
+      rowMenuRow = null;
       rowMenuItem = null;
     }
   });
 
+  selectAllCheck.addEventListener("change", () => {
+    const shownTabs = visibleDescriptors().map(d => d.tab);
+    const allSelected = shownTabs.length > 0 && shownTabs.every(tab => selectedTabs.has(tab));
+    selectedTabs.clear();
+    if (!allSelected) {
+      for (const tab of shownTabs) {
+        selectedTabs.add(tab);
+      }
+    }
+    lastSelectedIndex = -1;
+    renderPanel();
+  });
+
   scopeSpaceBtn.addEventListener("click", () => {
     scopeMode = "space";
+    selectedTabs.clear();
+    lastSelectedIndex = -1;
     renderPanel();
   });
   scopeAllBtn.addEventListener("click", () => {
     scopeMode = "all";
+    selectedTabs.clear();
+    lastSelectedIndex = -1;
     renderPanel();
   });
 
   keepAllBtn.addEventListener("click", () => {
-    const tabs = visibleDescriptors().map(d => d.tab);
+    const tabs = activeTargetTabs();
     if (tabs.length) {
+      selectedTabs.clear();
+      lastSelectedIndex = -1;
       keepTabsOpen(tabs, { showFeedback: true });
     }
   });
 
   delayAllBtn.addEventListener("click", () => {
-    const tabs = visibleDescriptors().map(d => d.tab);
+    const tabs = activeTargetTabs();
     if (!tabs.length) {
       return;
     }
@@ -3230,10 +3300,12 @@ function setupPendingReviewPanel() {
   });
 
   archiveAllBtn.addEventListener("click", async () => {
-    const tabs = visibleDescriptors().map(d => d.tab);
+    const tabs = activeTargetTabs();
     if (!tabs.length) {
       return;
     }
+    selectedTabs.clear();
+    lastSelectedIndex = -1;
     await archiveTabs(tabs, { reason: "manual", showToast: true });
     refreshPendingBucket({ notifyNew: false });
   });
@@ -3254,8 +3326,14 @@ function setupPendingReviewPanel() {
     }
     const prevAnchor = currentAnchor;
     const stillHovered = !!prevAnchor?.matches?.(":hover");
+    const separatorHovered = !!prevAnchor?.closest?.(".pinned-tabs-container-separator")?.matches?.(":hover");
     prevAnchor?.removeAttribute("open");
+    if (!separatorHovered) {
+      prevAnchor?.removeAttribute("expanded");
+    }
     currentAnchor = null;
+    selectedTabs.clear();
+    lastSelectedIndex = -1;
     if (!closingProgrammatically && stillHovered) {
       clearSuppressReopen();
       suppressReopenAnchor = prevAnchor;
@@ -3288,8 +3366,11 @@ function setupPendingReviewPanel() {
     return btn;
   };
 
-  function openRowMenu(item, anchorBtn) {
+  function openRowMenu(item, row, anchorBtn) {
+    rowMenuRow?.removeAttribute("menu-open");
+    rowMenuRow = row;
     rowMenuItem = item;
+    row.setAttribute("menu-open", "true");
     const isSingle = item.descriptors.length === 1;
     const pinItem = rowMenu.querySelector('[data-action="pin"]');
     if (pinItem) {
@@ -3350,12 +3431,54 @@ function setupPendingReviewPanel() {
     }
 
     const shown = visibleDescriptors();
+    const shownTabSet = new Set(shown.map(d => d.tab));
+    for (const tab of [...selectedTabs]) {
+      if (!shownTabSet.has(tab)) {
+        selectedTabs.delete(tab);
+      }
+    }
+
     const groups = groupPendingDescriptors(shown);
-    countBadgeEl.textContent = String(shown.length);
-    document.l10n.setAttributes(archiveAllBtn, "zen-tab-archive-pending-archive-all", {
-      tabCount: shown.length,
-    });
+    const canMultiSelect = groups.length >= 2;
+    if (!canMultiSelect && selectedTabs.size) {
+      selectedTabs.clear();
+      lastSelectedIndex = -1;
+    }
+    const selectedCount = selectedTabs.size;
+    const hasSelection = canMultiSelect && selectedCount > 0;
     const hasItems = shown.length > 0;
+
+    container.classList.toggle("has-selection", hasSelection);
+    container.classList.toggle("single-entry", !canMultiSelect);
+    listBar.hidden = !canMultiSelect;
+    countBadgeEl.hidden = !scopeBar.hidden;
+    countBadgeEl.textContent = String(shown.length);
+
+    selectAllCheck.disabled = !hasItems;
+    selectAllCheck.checked = hasItems && selectedCount === shown.length;
+    selectAllCheck.indeterminate = hasSelection && selectedCount < shown.length;
+
+    selectedStatusEl.hidden = !hasSelection;
+    if (hasSelection) {
+      document.l10n.setAttributes(selectedStatusEl, "zen-tab-archive-pending-selected-count", {
+        count: selectedCount,
+      });
+    }
+
+    if (hasSelection) {
+      document.l10n.setAttributes(keepAllBtn, "zen-tab-archive-pending-keep-selected", {
+        tabCount: selectedCount,
+      });
+      document.l10n.setAttributes(archiveAllBtn, "zen-tab-archive-pending-archive-selected", {
+        tabCount: selectedCount,
+      });
+    } else {
+      document.l10n.setAttributes(keepAllBtn, "zen-tab-archive-pending-keep-all");
+      document.l10n.setAttributes(archiveAllBtn, "zen-tab-archive-pending-archive-all", {
+        tabCount: shown.length,
+      });
+    }
+
     keepAllBtn.disabled = !hasItems;
     delayAllBtn.disabled = !hasItems;
     archiveAllBtn.disabled = !hasItems;
@@ -3363,9 +3486,43 @@ function setupPendingReviewPanel() {
     const allSpaces = new Map(spaces().map(space => [space.uuid, space]));
     const rows = [];
 
-    for (const item of groups) {
+    const toggleRowSelection = (index, { range = false } = {}) => {
+      const targetItem = groups[index];
+      if (!targetItem) {
+        return;
+      }
+      const targetTabs = targetItem.descriptors.map(d => d.tab);
+      const shouldSelect = !targetTabs.every(tab => selectedTabs.has(tab));
+      if (range && lastSelectedIndex >= 0 && lastSelectedIndex < groups.length) {
+        const start = Math.min(lastSelectedIndex, index);
+        const end = Math.max(lastSelectedIndex, index);
+        for (let idx = start; idx <= end; idx++) {
+          for (const d of groups[idx].descriptors) {
+            if (shouldSelect) {
+              selectedTabs.add(d.tab);
+            } else {
+              selectedTabs.delete(d.tab);
+            }
+          }
+        }
+      } else {
+        for (const tab of targetTabs) {
+          if (shouldSelect) {
+            selectedTabs.add(tab);
+          } else {
+            selectedTabs.delete(tab);
+          }
+        }
+      }
+      lastSelectedIndex = index;
+      renderPanel();
+    };
+
+    for (let rowIndex = 0; rowIndex < groups.length; rowIndex++) {
+      const item = groups[rowIndex];
       const lead = item.descriptors[0];
       const tabs = item.descriptors.map(d => d.tab);
+      const isSelected = tabs.every(tab => selectedTabs.has(tab));
       const isSplit = item.type === "split";
       const titleText = isSplit
         ? item.descriptors.map(d => d.tab.zenStaticLabel || d.tab.label || d.url).join(" · ")
@@ -3414,6 +3571,29 @@ function setupPendingReviewPanel() {
         }
       }
 
+      const checkbox = el("html:input", {
+        type: "checkbox",
+        class: "zen-tab-archive-pending-check",
+        "data-l10n-id": "zen-tab-archive-pending-row-check",
+        checked: isSelected,
+      });
+      checkbox.addEventListener("click", event => {
+        event.stopPropagation();
+        toggleRowSelection(rowIndex, { range: event.shiftKey });
+      });
+
+      const rowTooltip = isSplit
+        ? item.descriptors
+            .map(d => {
+              const t = d.tab.zenStaticLabel || d.tab.label || d.url;
+              return t && t !== d.url ? `${t}\n${d.url}` : d.url;
+            })
+            .join("\n\n")
+        : titleText && titleText !== lead.url
+          ? `${titleText}\n${lead.url}`
+          : lead.url;
+
+      let row;
       const actions = [
         makeIconBtn("check", "zen-tab-archive-pending-row-keep-tooltip", () => {
           keepTabsOpen(tabs);
@@ -3431,25 +3611,44 @@ function setupPendingReviewPanel() {
       }
       actions.push(
         makeIconBtn("menu", "zen-tab-archive-pending-row-more-tooltip", btn => {
-          openRowMenu(item, btn);
+          openRowMenu(item, row, btn);
         })
       );
 
-      const row = el("html:div", { class: "zen-tab-archive-pending-row", tabindex: "0" }, [
-        iconEl,
-        el("html:div", { class: "zen-tab-archive-pending-row-text" }, [
-          el("html:div", { class: "zen-tab-archive-pending-row-title", text: titleText }),
-          el("html:div", { class: "zen-tab-archive-pending-row-sub" }, subParts),
-        ]),
-        el("html:div", { class: "zen-tab-archive-pending-row-actions" }, actions),
-      ]);
+      row = el(
+        "html:div",
+        {
+          class: `zen-tab-archive-pending-row${isSelected ? " selected" : ""}`,
+          tabindex: "0",
+        },
+        [
+          checkbox,
+          iconEl,
+          el("html:div", { class: "zen-tab-archive-pending-row-text", title: rowTooltip }, [
+            el("html:div", { class: "zen-tab-archive-pending-row-title", text: titleText }),
+            el("html:div", { class: "zen-tab-archive-pending-row-sub" }, subParts),
+          ]),
+          el("html:div", { class: "zen-tab-archive-pending-row-actions" }, actions),
+        ]
+      );
 
-      row.addEventListener("click", () => {
+      row.addEventListener("click", event => {
+        if (
+          canMultiSelect &&
+          (event.ctrlKey || event.metaKey || event.shiftKey || selectedTabs.size > 0)
+        ) {
+          event.preventDefault();
+          toggleRowSelection(rowIndex, { range: event.shiftKey });
+          return;
+        }
         panel.hidePopup();
         selectTab(lead.tab);
       });
       row.addEventListener("keydown", event => {
-        if (event.key === "Enter" || event.key === " ") {
+        if (event.key === " " && canMultiSelect) {
+          event.preventDefault();
+          toggleRowSelection(rowIndex, { range: event.shiftKey });
+        } else if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           panel.hidePopup();
           selectTab(lead.tab);

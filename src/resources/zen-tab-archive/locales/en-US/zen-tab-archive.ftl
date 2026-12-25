@@ -176,14 +176,30 @@ zen-tab-archive-pending-button =
     }
 zen-tab-archive-pending-button-suffix = to archive
 zen-tab-archive-pending-panel-title = Ready to Archive
+zen-tab-archive-pending-select-all =
+    .title = Select or deselect all listed tabs
+zen-tab-archive-pending-select-all-label = Select all
+zen-tab-archive-pending-selected-count = { $count } selected
+zen-tab-archive-pending-row-check =
+    .title = Select tab (Shift+click for range)
 zen-tab-archive-pending-scope-space = This Space ({ $count })
+    .title = Show pending tabs in the current Space
 zen-tab-archive-pending-scope-all = All Spaces ({ $count })
+    .title = Show pending tabs across all Spaces
 zen-tab-archive-pending-keep-all = Keep All
-zen-tab-archive-pending-delay-all = Delay ▾
+    .title = Reset inactivity timer so all listed tabs stay open
+zen-tab-archive-pending-keep-selected = Keep ({ $tabCount })
+    .title = Reset inactivity timer for selected tabs
+zen-tab-archive-pending-delay-all =
+    .title = Postpone auto-archiving for a chosen duration
+zen-tab-archive-pending-delay-all-label = Delay
 zen-tab-archive-pending-archive-all = { $tabCount ->
     [one] Archive (1)
    *[other] Archive All ({ $tabCount })
 }
+    .title = Move listed tabs to Archive now (can be undone)
+zen-tab-archive-pending-archive-selected = Archive ({ $tabCount })
+    .title = Move selected tabs to Archive now (can be undone)
 zen-tab-archive-pending-row-archive-now =
     .label = Archive Now
 zen-tab-archive-pending-row-keep =
