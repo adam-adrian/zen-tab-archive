@@ -20,6 +20,7 @@ import {
   formatDurationShort,
   getLastArchivedBatch,
   getSplitGroupPeers,
+  groupPendingBySpace,
   groupPendingDescriptors,
   groupRestoredSplitTabs,
   isBlankOrInternalUrl,
@@ -40,6 +41,7 @@ import {
   resolveSpaceThresholdMs,
   safeIconUrl,
   selectAutoArchiveCandidates,
+  sortPendingItems,
   updateExclusionList,
   validEntry,
   validWorkspaceSetting,
@@ -1957,20 +1959,36 @@ test("snooze deadlines, pending bucket grouping, and ask-before-archive store or
 
   // Pending grouping merges split views atomically and sorts oldest-activity first
   const grouped = groupPendingDescriptors([
-    makeTabDesc({ id: "newer", workspaceId: "ws-1", lastAccessed: now - 13 * MS.h }),
+    makeTabDesc({
+      id: "newer",
+      workspaceId: "ws-1",
+      title: "Alpha Docs",
+      url: "https://zeta.example/docs",
+      lastAccessed: now - 13 * MS.h,
+    }),
     makeTabDesc({
       id: "sp-a",
       workspaceId: "ws-2",
+      title: "Mid Split",
+      url: "https://beta.example/a",
       splitGroupId: "sg-1",
       lastAccessed: now - 24 * MS.h,
     }),
     makeTabDesc({
       id: "sp-b",
       workspaceId: "ws-2",
+      title: "Mid Split B",
+      url: "https://beta.example/b",
       splitGroupId: "sg-1",
       lastAccessed: now - 18 * MS.h,
     }),
-    makeTabDesc({ id: "oldest", workspaceId: "ws-1", lastAccessed: now - 30 * MS.h }),
+    makeTabDesc({
+      id: "oldest",
+      workspaceId: "ws-1",
+      title: "Zulu Notes",
+      url: "https://alpha.example/notes",
+      lastAccessed: now - 30 * MS.h,
+    }),
   ]);
   assert.deepEqual(
     grouped.map(g => ({ type: g.type, ids: g.descriptors.map(d => d.id), ws: g.workspaceId })),
@@ -1978,6 +1996,34 @@ test("snooze deadlines, pending bucket grouping, and ask-before-archive store or
       { type: "tab", ids: ["oldest"], ws: "ws-1" },
       { type: "split", ids: ["sp-a", "sp-b"], ws: "ws-2" },
       { type: "tab", ids: ["newer"], ws: "ws-1" },
+    ]
+  );
+
+  // Pending sorting modes (default newest, oldest, domain, title)
+  assert.deepEqual(
+    sortPendingItems(grouped).map(g => g.descriptors[0].id),
+    ["newer", "sp-a", "oldest"]
+  );
+  assert.deepEqual(
+    sortPendingItems(grouped, "oldest").map(g => g.descriptors[0].id),
+    ["oldest", "sp-a", "newer"]
+  );
+  assert.deepEqual(
+    sortPendingItems(grouped, "domain").map(g => g.descriptors[0].id),
+    ["oldest", "sp-a", "newer"]
+  );
+  assert.deepEqual(
+    sortPendingItems(grouped, "title").map(g => g.descriptors[0].id),
+    ["newer", "sp-a", "oldest"]
+  );
+
+  // Per-Space grouping puts active Space first, then follows Zen workspace order
+  const bySpace = groupPendingBySpace(grouped, ["ws-1", "ws-2"], "ws-2");
+  assert.deepEqual(
+    bySpace.map(s => ({ ws: s.workspaceId, tabCount: s.tabCount, items: s.items.length })),
+    [
+      { ws: "ws-2", tabCount: 2, items: 1 },
+      { ws: "ws-1", tabCount: 2, items: 2 },
     ]
   );
 

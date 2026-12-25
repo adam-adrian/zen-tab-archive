@@ -30,6 +30,7 @@ export const WORKSPACE_DURATION_PRESETS = Object.freeze([
 ]);
 
 export const SNOOZE_DURATION_PRESETS = Object.freeze(["1h", "3h", "6h", "24h"]);
+export const PENDING_SORT_MODES = Object.freeze(["newest", "oldest", "domain", "title"]);
 
 const DURATION_RE = /^(\d+(?:\.\d+)?)\s*([mhdw])$/i;
 const BLANK_URLS = new Set(["", "about:blank", "about:newtab", "about:home"]);
@@ -999,6 +1000,95 @@ export function groupPendingDescriptors(descriptors) {
 
   items.sort((a, b) => a.latestLastAccessed - b.latestLastAccessed);
   return items;
+}
+
+/**
+ * Sorts grouped pending items without mutating the input array.
+ *
+ * @param {object[]} items
+ * @param {"newest"|"oldest"|"domain"|"title"} [sortBy]
+ * @returns {object[]}
+ */
+export function sortPendingItems(items, sortBy = "newest") {
+  const mode = PENDING_SORT_MODES.includes(sortBy) ? sortBy : "newest";
+  const hostFor = item => {
+    const url = item?.descriptors?.[0]?.url || "";
+    try {
+      return new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+    } catch {
+      return url.toLowerCase();
+    }
+  };
+  const titleFor = item => {
+    const desc = item?.descriptors?.[0];
+    return String(desc?.title || desc?.url || "").toLowerCase();
+  };
+
+  return [...items].sort((a, b) => {
+    if (mode === "newest") {
+      return (b.latestLastAccessed || 0) - (a.latestLastAccessed || 0);
+    }
+    if (mode === "domain") {
+      return (
+        hostFor(a).localeCompare(hostFor(b)) ||
+        titleFor(a).localeCompare(titleFor(b)) ||
+        (a.latestLastAccessed || 0) - (b.latestLastAccessed || 0)
+      );
+    }
+    if (mode === "title") {
+      return (
+        titleFor(a).localeCompare(titleFor(b)) ||
+        (a.latestLastAccessed || 0) - (b.latestLastAccessed || 0)
+      );
+    }
+    return (a.latestLastAccessed || 0) - (b.latestLastAccessed || 0);
+  });
+}
+
+/**
+ * Groups pending UI items by workspaceId, putting `activeWorkspaceId` first,
+ * followed by `orderedWorkspaceIds`, then any remaining workspaces.
+ *
+ * @param {object[]} items
+ * @param {string[]} [orderedWorkspaceIds]
+ * @param {string} [activeWorkspaceId]
+ * @returns {Array<{ workspaceId: string, items: object[], tabCount: number }>}
+ */
+export function groupPendingBySpace(items, orderedWorkspaceIds = [], activeWorkspaceId = "") {
+  const bySpace = new Map();
+  for (const item of items) {
+    const wsId = item?.workspaceId || "";
+    if (!bySpace.has(wsId)) {
+      bySpace.set(wsId, []);
+    }
+    bySpace.get(wsId).push(item);
+  }
+
+  const order = [];
+  const seen = new Set();
+  const pushId = id => {
+    if (id !== undefined && id !== null && !seen.has(id) && bySpace.has(id)) {
+      seen.add(id);
+      order.push(id);
+    }
+  };
+
+  if (activeWorkspaceId) {
+    pushId(activeWorkspaceId);
+  }
+  for (const id of orderedWorkspaceIds) {
+    pushId(id);
+  }
+  const rest = [...bySpace.keys()].filter(id => !seen.has(id)).sort();
+  for (const id of rest) {
+    pushId(id);
+  }
+
+  return order.map(workspaceId => {
+    const groupItems = bySpace.get(workspaceId);
+    const tabCount = groupItems.reduce((sum, item) => sum + (item.descriptors?.length || 0), 0);
+    return { workspaceId, items: groupItems, tabCount };
+  });
 }
 
 /**

@@ -25,6 +25,7 @@ const {
   ARCHIVE_RESULT_SOURCE,
   MIN_ARCHIVE_AFTER_MS,
   MS,
+  PENDING_SORT_MODES,
   SNOOZE_DURATION_PRESETS,
   WORKSPACE_DURATION_PRESETS,
   computeAutoArchiveRemainingMs,
@@ -32,6 +33,7 @@ const {
   formatDurationShort,
   getLastArchivedBatch,
   getSplitGroupPeers,
+  groupPendingBySpace,
   groupPendingDescriptors,
   groupRestoredSplitTabs,
   isBlankOrInternalUrl,
@@ -42,6 +44,7 @@ const {
   patchUrlbarShared,
   safeIconUrl,
   selectAutoArchiveCandidates,
+  sortPendingItems,
 } = ChromeUtils.importESModule(`${BASE_RES}ArchiveLogic.mjs`);
 
 const lazy = {};
@@ -729,6 +732,7 @@ function describeTab(tab, now, { thresholdMs = 0, getThresholdMs = null, skipAud
     snoozedUntil,
     soundPlaying,
     pictureInPicture,
+    title: tab?.zenStaticLabel || tab?.label || url,
     url,
     lastAccessed,
     splitGroupId,
@@ -1860,15 +1864,68 @@ function setupTabContextMenu() {
     return tabs.filter(canManualArchive);
   };
 
-  let soonBadgeLabel = "soon";
+  let soonBadgeLabel = "Soon";
+  let pendingBadgeLabel = "Pending";
   document.l10n
-    ?.formatValue("zen-tab-archive-context-badge-soon")
-    .then(value => {
-      if (value) {
-        soonBadgeLabel = value;
+    ?.formatValues([
+      "zen-tab-archive-context-badge-soon",
+      "zen-tab-archive-context-badge-pending",
+    ])
+    .then(([soon, pending]) => {
+      if (soon) {
+        soonBadgeLabel = soon;
+      }
+      if (pending) {
+        pendingBadgeLabel = pending;
       }
     })
     .catch(() => {});
+
+  const BADGE_ICON_TIME = "chrome://browser/skin/zen-icons/selectable/time.svg";
+  const BADGE_ICON_INBOX = "chrome://browser/skin/zen-icons/selectable/inbox.svg";
+
+  const ensureBadgeNode = elNode => {
+    if (!elNode.renderedOnce && typeof elNode.render === "function") {
+      elNode.render();
+    }
+    let badge = elNode.querySelector(":scope > .zen-tab-archive-context-badge");
+    if (!badge) {
+      badge = el(
+        "html:span",
+        { class: "zen-tab-archive-context-badge", "aria-hidden": "true", hidden: true },
+        [
+          el("html:img", { class: "zen-tab-archive-context-badge-icon", src: BADGE_ICON_TIME }),
+          el("html:span", { class: "zen-tab-archive-context-badge-label" }),
+        ]
+      );
+      elNode.append(badge);
+    }
+    return badge;
+  };
+
+  const clearBadge = elNode => {
+    const badge = elNode.querySelector(":scope > .zen-tab-archive-context-badge");
+    if (badge) {
+      badge.hidden = true;
+    }
+  };
+
+  const applyBadge = (elNode, value, isPending) => {
+    if (!value) {
+      clearBadge(elNode);
+      return;
+    }
+    const badge = ensureBadgeNode(elNode);
+    const icon = badge.querySelector(".zen-tab-archive-context-badge-icon");
+    const label = badge.querySelector(".zen-tab-archive-context-badge-label");
+    if (icon) {
+      icon.src = isPending ? BADGE_ICON_INBOX : BADGE_ICON_TIME;
+    }
+    if (label) {
+      label.textContent = value;
+    }
+    badge.hidden = false;
+  };
 
   const onPopupShowing = event => {
     if (event.target !== contextMenu) {
@@ -1898,9 +1955,9 @@ function setupTabContextMenu() {
 
     item.hidden = !tabs.length;
     if (!tabs.length) {
-      item.removeAttribute("badge");
+      clearBadge(item);
       splitItem.hidden = true;
-      splitItem.removeAttribute("badge");
+      clearBadge(splitItem);
       return;
     }
     document.l10n.setAttributes(item, "zen-tab-archive-context-menu", {
@@ -1912,27 +1969,25 @@ function setupTabContextMenu() {
     splitItem.hidden = !showSplit;
 
     const remaining = tabs.length === 1 ? getTabAutoArchiveRemainingMs(tabs[0]) : null;
-    const badgeValue = remaining !== null ? formatDurationShort(remaining) || soonBadgeLabel : null;
+    const isPendingConfirmation =
+      remaining === 0 && TabArchive.shouldAskBeforeArchive();
+    const badgeValue =
+      remaining !== null
+        ? formatDurationShort(remaining) ||
+          (isPendingConfirmation ? pendingBadgeLabel : soonBadgeLabel)
+        : null;
 
     if (showSplit) {
       document.l10n.setAttributes(splitItem, "zen-tab-archive-context-split", {
         tabCount: splitTabs.length,
       });
-      item.removeAttribute("badge");
-      if (badgeValue) {
-        splitItem.setAttribute("badge", badgeValue);
-      } else {
-        splitItem.removeAttribute("badge");
-      }
+      clearBadge(item);
+      applyBadge(splitItem, badgeValue, isPendingConfirmation);
       return;
     }
 
-    splitItem.removeAttribute("badge");
-    if (badgeValue) {
-      item.setAttribute("badge", badgeValue);
-    } else {
-      item.removeAttribute("badge");
-    }
+    clearBadge(splitItem);
+    applyBadge(item, badgeValue, isPendingConfirmation);
   };
 
   contextMenu.addEventListener("popupshowing", onPopupShowing);
@@ -3016,6 +3071,7 @@ function setupPendingReviewPanel() {
 
   document.getElementById("zen-tab-archive-pending-panel")?.remove();
   document.getElementById("zen-tab-archive-pending-delay-menu")?.remove();
+  document.getElementById("zen-tab-archive-pending-sort-menu")?.remove();
   document.getElementById("zen-tab-archive-pending-row-menu")?.remove();
 
   let scopeMode = "space"; // "space" | "all"
@@ -3028,13 +3084,42 @@ function setupPendingReviewPanel() {
   let rowMenuRow = null;
   const selectedTabs = new Set();
   const panelUnseenTabs = new Set();
+  const collapsedSpaces = new Set();
   let lastSelectedIndex = -1;
+
+  const readSortPref = () => {
+    const raw = Services.prefs.getStringPref(PREF + "pending-sort", "newest");
+    return PENDING_SORT_MODES.includes(raw) ? raw : "newest";
+  };
+  let sortMode = readSortPref();
 
   const titleEl = el("html:span", {
     class: "zen-tab-archive-pending-title",
     "data-l10n-id": "zen-tab-archive-pending-panel-title",
   });
   const countBadgeEl = el("html:span", { class: "zen-tab-archive-pending-count" });
+
+  const sortLabelEl = el("html:span", {
+    class: "zen-tab-archive-pending-sort-label",
+    "data-l10n-id": `zen-tab-archive-pending-sort-${sortMode}`,
+  });
+  const sortBtn = el(
+    "html:button",
+    {
+      type: "button",
+      class: "zen-tab-archive-pending-sort-btn",
+      "data-l10n-id": "zen-tab-archive-pending-sort-tooltip",
+      hidden: true,
+    },
+    [
+      el("html:img", {
+        class: "zen-tab-archive-pending-sort-icon",
+        src: `${ZEN_ICONS}circle-bars-filter.svg`,
+        alt: "",
+      }),
+      sortLabelEl,
+    ]
+  );
 
   const scopeSpaceBtn = el("html:button", {
     type: "button",
@@ -3050,7 +3135,10 @@ function setupPendingReviewPanel() {
   ]);
 
   const header = el("html:div", { class: "zen-tab-archive-pending-header" }, [
-    el("html:div", { class: "zen-tab-archive-pending-heading" }, [titleEl, countBadgeEl]),
+    el("html:div", { class: "zen-tab-archive-pending-heading" }, [
+      el("html:div", { class: "zen-tab-archive-pending-heading-left" }, [titleEl, countBadgeEl]),
+      sortBtn,
+    ]),
     scopeBar,
   ]);
 
@@ -3152,6 +3240,20 @@ function setupPendingReviewPanel() {
     buildDelayMenuItems()
   );
 
+  const sortMenu = el(
+    "menupopup",
+    { id: "zen-tab-archive-pending-sort-menu" },
+    PENDING_SORT_MODES.map(mode =>
+      el("menuitem", {
+        type: "radio",
+        name: "zen-tab-archive-pending-sort",
+        "data-sort-mode": mode,
+        "data-l10n-id": `zen-tab-archive-pending-sort-${mode}`,
+        checked: mode === sortMode,
+      })
+    )
+  );
+
   const rowDelayPopup = el("menupopup", {}, buildDelayMenuItems());
   const rowMenu = el("menupopup", { id: "zen-tab-archive-pending-row-menu" }, [
     el("menuitem", {
@@ -3190,7 +3292,27 @@ function setupPendingReviewPanel() {
     }),
   ]);
 
-  popupSet.append(panel, delayMenu, rowMenu);
+  popupSet.append(panel, delayMenu, sortMenu, rowMenu);
+
+  sortBtn.addEventListener("click", () => {
+    for (const mi of sortMenu.querySelectorAll("menuitem[data-sort-mode]")) {
+      setMenuChecked(mi, mi.dataset.sortMode === sortMode);
+    }
+    sortMenu.openPopup(sortBtn, "after_end", 0, 4, false, false);
+  });
+
+  sortMenu.addEventListener("command", event => {
+    const mode = event.target.dataset.sortMode;
+    if (!mode || !PENDING_SORT_MODES.includes(mode) || mode === sortMode) {
+      return;
+    }
+    sortMode = mode;
+    try {
+      Services.prefs.setStringPref(PREF + "pending-sort", mode);
+    } catch {}
+    lastSelectedIndex = -1;
+    renderPanel();
+  });
 
   const visibleDescriptors = () => {
     if (scopeMode === "all" || !scopeWorkspaceId) {
@@ -3314,6 +3436,35 @@ function setupPendingReviewPanel() {
     if (changed) {
       syncPendingSeparatorButtons(pendingDescriptors);
     }
+  };
+
+  const captureUnseenForPanel = () => {
+    for (const desc of pendingDescriptors) {
+      if (desc?.tab && !seenPendingTabs.has(desc.tab)) {
+        panelUnseenTabs.add(desc.tab);
+      }
+    }
+    markVisiblePendingSeen();
+  };
+
+  const makeSpaceIconNode = space => {
+    const icon = space?.icon;
+    if (typeof icon !== "string" || !icon) {
+      return null;
+    }
+    if (icon.includes("/") || icon.endsWith(".svg") || icon.startsWith("data:")) {
+      const img = el("html:img", {
+        class: "zen-tab-archive-pending-space-icon",
+        src: icon,
+        alt: "",
+      });
+      img.addEventListener("error", () => img.remove());
+      return img;
+    }
+    return el("html:span", {
+      class: "zen-tab-archive-pending-space-emoji",
+      text: icon,
+    });
   };
 
   scopeSpaceBtn.addEventListener("click", () => {
@@ -3489,8 +3640,9 @@ function setupPendingReviewPanel() {
       }
     }
 
-    const groups = groupPendingDescriptors(shown);
-    const canMultiSelect = groups.length >= 2;
+    const rawGroups = groupPendingDescriptors(shown);
+    const sortedGroups = sortPendingItems(rawGroups, sortMode);
+    const canMultiSelect = sortedGroups.length >= 2;
     if (!canMultiSelect && selectedTabs.size) {
       selectedTabs.clear();
       lastSelectedIndex = -1;
@@ -3502,6 +3654,8 @@ function setupPendingReviewPanel() {
     container.classList.toggle("has-selection", hasSelection);
     container.classList.toggle("single-entry", !canMultiSelect);
     listBar.hidden = !canMultiSelect;
+    sortBtn.hidden = sortedGroups.length < 2;
+    document.l10n.setAttributes(sortLabelEl, `zen-tab-archive-pending-sort-${sortMode}`);
     countBadgeEl.hidden = !scopeBar.hidden;
     countBadgeEl.textContent = String(shown.length);
 
@@ -3534,21 +3688,32 @@ function setupPendingReviewPanel() {
     delayAllBtn.disabled = !hasItems;
     archiveAllBtn.disabled = !hasItems;
 
-    const allSpaces = new Map(spaces().map(space => [space.uuid, space]));
-    const rows = [];
+    const spaceList = spaces();
+    const allSpaces = new Map(spaceList.map(space => [space.uuid, space]));
+    const activeWs = scopeWorkspaceId || window.gZenWorkspaces?.activeWorkspace || "";
+    const spaceSections =
+      scopeMode === "all"
+        ? groupPendingBySpace(
+            sortedGroups,
+            spaceList.map(space => space.uuid),
+            activeWs
+          )
+        : [{ workspaceId: activeWs, items: sortedGroups, tabCount: shown.length }];
+    const showSpaceHeaders = scopeMode === "all" && spaceSections.length > 1;
+    const displayGroups = spaceSections.flatMap(section => section.items);
 
     const toggleRowSelection = (index, { range = false } = {}) => {
-      const targetItem = groups[index];
+      const targetItem = displayGroups[index];
       if (!targetItem) {
         return;
       }
       const targetTabs = targetItem.descriptors.map(d => d.tab);
       const shouldSelect = !targetTabs.every(tab => selectedTabs.has(tab));
-      if (range && lastSelectedIndex >= 0 && lastSelectedIndex < groups.length) {
+      if (range && lastSelectedIndex >= 0 && lastSelectedIndex < displayGroups.length) {
         const start = Math.min(lastSelectedIndex, index);
         const end = Math.max(lastSelectedIndex, index);
         for (let idx = start; idx <= end; idx++) {
-          for (const d of groups[idx].descriptors) {
+          for (const d of displayGroups[idx].descriptors) {
             if (shouldSelect) {
               selectedTabs.add(d.tab);
             } else {
@@ -3569,8 +3734,7 @@ function setupPendingReviewPanel() {
       renderPanel();
     };
 
-    for (let rowIndex = 0; rowIndex < groups.length; rowIndex++) {
-      const item = groups[rowIndex];
+    const buildRow = (item, rowIndex) => {
       const lead = item.descriptors[0];
       const tabs = item.descriptors.map(d => d.tab);
       const isSelected = tabs.every(tab => selectedTabs.has(tab));
@@ -3609,7 +3773,7 @@ function setupPendingReviewPanel() {
           })
         );
       }
-      if (scopeMode === "all" && allSpaces.size > 1) {
+      if (!showSpaceHeaders && scopeMode === "all" && allSpaces.size > 1) {
         const sp = allSpaces.get(item.workspaceId);
         if (sp) {
           const spIcon = sp.icon && !sp.icon.includes("/") ? `${sp.icon} ` : "";
@@ -3719,10 +3883,95 @@ function setupPendingReviewPanel() {
         }
       });
 
-      rows.push(row);
+      return row;
+    };
+
+    const listNodes = [];
+    let flatIndex = 0;
+    for (const section of spaceSections) {
+      if (showSpaceHeaders) {
+        const wsKey = section.workspaceId || "";
+        const isCollapsed = collapsedSpaces.has(wsKey);
+        const sp = allSpaces.get(section.workspaceId);
+        const iconNode = makeSpaceIconNode(sp);
+        const chevronEl = el("html:img", {
+          class: "zen-tab-archive-pending-space-chevron",
+          src: `${ZEN_ICONS}arrow-down.svg`,
+          alt: "",
+        });
+        const leadingSlot = el(
+          "html:span",
+          {
+            class: `zen-tab-archive-pending-space-leading${iconNode ? " has-icon" : ""}`,
+          },
+          [...(iconNode ? [iconNode] : []), chevronEl]
+        );
+        const nameWrap = el("html:span", { class: "zen-tab-archive-pending-space-name-wrap" }, [
+          leadingSlot,
+          el("html:span", {
+            class: "zen-tab-archive-pending-space-name",
+            text: sp?.name || section.workspaceId || "Space",
+          }),
+        ]);
+        const sectionTabs = section.items.flatMap(item => item.descriptors.map(d => d.tab));
+        const sectionSelectedCount = sectionTabs.filter(tab => selectedTabs.has(tab)).length;
+        const sectionHasUnseen = sectionTabs.some(tab => panelUnseenTabs.has(tab));
+        const countText =
+          sectionSelectedCount > 0
+            ? `${sectionSelectedCount} / ${section.tabCount}`
+            : String(section.tabCount);
+        const headerBtn = el(
+          "html:button",
+          {
+            type: "button",
+            class: "zen-tab-archive-pending-space-header",
+            "aria-expanded": String(!isCollapsed),
+          },
+          [
+            nameWrap,
+            el("html:span", { class: "zen-tab-archive-pending-space-meta" }, [
+              ...(sectionHasUnseen
+                ? [el("html:span", { class: "zen-tab-archive-pending-space-dot" })]
+                : []),
+              el("html:span", {
+                class: "zen-tab-archive-pending-space-count",
+                text: countText,
+              }),
+            ]),
+          ]
+        );
+        const bodyInner = el(
+          "html:div",
+          { class: "zen-tab-archive-pending-space-body-inner" },
+          section.items.map(item => buildRow(item, flatIndex++))
+        );
+        const bodyEl = el("html:div", { class: "zen-tab-archive-pending-space-body" }, [bodyInner]);
+        const groupEl = el(
+          "html:div",
+          {
+            class: `zen-tab-archive-pending-space-group${isCollapsed ? " collapsed" : ""}`,
+          },
+          [headerBtn, bodyEl]
+        );
+        headerBtn.addEventListener("click", () => {
+          const nextCollapsed = !groupEl.classList.contains("collapsed");
+          if (nextCollapsed) {
+            collapsedSpaces.add(wsKey);
+          } else {
+            collapsedSpaces.delete(wsKey);
+          }
+          groupEl.classList.toggle("collapsed", nextCollapsed);
+          headerBtn.setAttribute("aria-expanded", String(!nextCollapsed));
+        });
+        listNodes.push(groupEl);
+      } else {
+        for (const item of section.items) {
+          listNodes.push(buildRow(item, flatIndex++));
+        }
+      }
     }
 
-    listEl.replaceChildren(...rows);
+    listEl.replaceChildren(...listNodes);
   }
 
   function findActiveSeparatorButton() {
@@ -3752,12 +4001,7 @@ function setupPendingReviewPanel() {
         ? "all"
         : "space";
     panelUnseenTabs.clear();
-    for (const desc of pendingDescriptors) {
-      if (desc?.tab && !seenPendingTabs.has(desc.tab)) {
-        panelUnseenTabs.add(desc.tab);
-      }
-    }
-    markVisiblePendingSeen();
+    captureUnseenForPanel();
     renderPanel();
 
     currentAnchor?.removeAttribute("open");
@@ -3799,6 +4043,7 @@ function setupPendingReviewPanel() {
     },
     refreshIfOpen() {
       if (panel.state === "open" || panel.state === "showing") {
+        captureUnseenForPanel();
         renderPanel();
       }
     },
@@ -3824,6 +4069,7 @@ function setupPendingReviewPanel() {
     pendingPanelController = null;
     panel.remove();
     delayMenu.remove();
+    sortMenu.remove();
     rowMenu.remove();
   });
 }

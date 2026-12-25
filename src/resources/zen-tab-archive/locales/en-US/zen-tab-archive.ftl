@@ -45,7 +45,8 @@ zen-tab-archive-context-undo =
         [one] Reopen Last Archived Tab
        *[other] Reopen Last Archived Split ({ $tabCount } Tabs)
     }
-zen-tab-archive-context-badge-soon = soon
+zen-tab-archive-context-badge-soon = Soon
+zen-tab-archive-context-badge-pending = Pending
 
 zen-tab-archive-workspace-menu =
     .label = Tab Archive
@@ -110,8 +111,8 @@ zen-tab-archive-toast-delay =
 zen-tab-archive-toast-keep =
     .label = Keep
 zen-tab-archive-toast-pending = { $tabCount ->
-    [one] 1 inactive tab ready to archive
-   *[other] { $tabCount } inactive tabs ready to archive
+    [one] 1 inactive tab pending archive
+   *[other] { $tabCount } inactive tabs pending archive
 }
 zen-tab-archive-toast-delayed = { $tabCount ->
     [one] Auto-archive delayed by { $duration }
@@ -167,15 +168,25 @@ zen-tab-archive-urlbar-action-search = Search archived tabs
 
 zen-tab-archive-pending-button =
     .title = { $tabCount ->
-        [one] Review 1 inactive tab ready to archive
-       *[other] Review { $tabCount } inactive tabs ready to archive
+        [one] Review 1 inactive tab pending archive
+       *[other] Review { $tabCount } inactive tabs pending archive
     }
     .aria-label = { $tabCount ->
-        [one] 1 tab ready to archive
-       *[other] { $tabCount } tabs ready to archive
+        [one] 1 tab pending archive
+       *[other] { $tabCount } tabs pending archive
     }
-zen-tab-archive-pending-button-suffix = to archive
-zen-tab-archive-pending-panel-title = Ready to Archive
+zen-tab-archive-pending-button-suffix = pending
+zen-tab-archive-pending-panel-title = Pending Archive
+zen-tab-archive-pending-sort-tooltip =
+    .title = Sort pending tabs
+zen-tab-archive-pending-sort-oldest = Longest inactive
+    .label = Longest inactive
+zen-tab-archive-pending-sort-newest = Most recent
+    .label = Most recent
+zen-tab-archive-pending-sort-domain = Domain (A–Z)
+    .label = Domain (A–Z)
+zen-tab-archive-pending-sort-title = Title (A–Z)
+    .label = Title (A–Z)
 zen-tab-archive-pending-select-all =
     .title = Select or deselect all listed tabs
 zen-tab-archive-pending-select-all-label = Select all
@@ -183,7 +194,7 @@ zen-tab-archive-pending-selected-count = { $count } selected
 zen-tab-archive-pending-row-check =
     .title = Select tab (Shift+click for range)
 zen-tab-archive-pending-row-new =
-    .title = Newly ready to archive
+    .title = Newly pending archive
 zen-tab-archive-pending-scope-space = This Space ({ $count })
     .title = Show pending tabs in the current Space
 zen-tab-archive-pending-scope-all = All Spaces ({ $count })
