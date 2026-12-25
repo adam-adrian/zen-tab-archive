@@ -111,8 +111,8 @@ zen-tab-archive-toast-delay =
 zen-tab-archive-toast-keep =
     .label = Keep
 zen-tab-archive-toast-pending = { $tabCount ->
-    [one] 1 inactive tab pending archive
-   *[other] { $tabCount } inactive tabs pending archive
+    [one] 1 tab waiting to archive
+   *[other] { $tabCount } tabs waiting to archive
 }
 zen-tab-archive-toast-delayed = { $tabCount ->
     [one] Auto-archive delayed by { $duration }
@@ -168,15 +168,15 @@ zen-tab-archive-urlbar-action-search = Search archived tabs
 
 zen-tab-archive-pending-button =
     .title = { $tabCount ->
-        [one] Review 1 inactive tab pending archive
-       *[other] Review { $tabCount } inactive tabs pending archive
+        [one] Review 1 tab waiting to archive
+       *[other] Review { $tabCount } tabs waiting to archive
     }
     .aria-label = { $tabCount ->
-        [one] 1 tab pending archive
-       *[other] { $tabCount } tabs pending archive
+        [one] 1 tab waiting to archive
+       *[other] { $tabCount } tabs waiting to archive
     }
-zen-tab-archive-pending-button-suffix = pending
-zen-tab-archive-pending-panel-title = Pending Archive
+zen-tab-archive-pending-button-suffix = to archive
+zen-tab-archive-pending-panel-title = Pending Review
 zen-tab-archive-pending-sort-tooltip =
     .title = Sort pending tabs
 zen-tab-archive-pending-sort-oldest = Longest inactive
@@ -194,7 +194,7 @@ zen-tab-archive-pending-selected-count = { $count } selected
 zen-tab-archive-pending-row-check =
     .title = Select tab (Shift+click for range)
 zen-tab-archive-pending-row-new =
-    .title = Newly pending archive
+    .title = Added since last review
 zen-tab-archive-pending-scope-space = This Space ({ $count })
     .title = Show pending tabs in the current Space
 zen-tab-archive-pending-scope-all = All Spaces ({ $count })
