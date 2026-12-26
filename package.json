@@ -1,6 +1,6 @@
 {
   "name": "zen-tab-archive",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Arc-style auto-archiving for inactive tabs in Zen Browser, with a dedicated Archived section in Zen Library.",

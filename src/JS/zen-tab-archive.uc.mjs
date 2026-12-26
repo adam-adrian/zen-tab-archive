@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name           Zen Tab Archive
 // @description    Arc-style auto-archiving for inactive tabs in Zen Browser, with a dedicated Archived tab in Zen Library.
-// @version        0.1.0
+// @version        0.2.0
 // @include        main
 // ==/UserScript==
 
