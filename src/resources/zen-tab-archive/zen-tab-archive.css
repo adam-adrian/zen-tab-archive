@@ -95,10 +95,10 @@
 
 /* --- Toasts -------------------------------------------------------------- */
 
-#zen-toast-container:has(label[data-l10n-id^="zen-tab-archive-toast-"]) {
+#zen-toast-container[data-zen-tab-archive-toast="true"] {
   width: 0;
 
-  & > .zen-toast:has(label[data-l10n-id^="zen-tab-archive-toast-"]) {
+  & > .zen-toast[data-zen-tab-archive-toast="true"] {
     position: relative;
     margin-bottom: var(--zen-space-8);
     max-width: calc(100vw - 2 * var(--zen-toast-spacing));
@@ -198,7 +198,9 @@ menuitem[data-l10n-id="zen-tab-archive-pending-row-pin"] {
   --menu-image: url("chrome://browser/skin/zen-icons/pin.svg");
 }
 
-menuitem[data-l10n-id="zen-tab-archive-pending-row-exclude-tab"] {
+menuitem[data-l10n-id="zen-tab-archive-pending-row-exclude-tab"],
+menuitem[data-l10n-id="zen-tab-archive-pending-row-exclude-url"],
+menuitem[data-l10n-id="zen-tab-archive-pending-row-exclude-domain"] {
   --menu-image: url("chrome://browser/skin/zen-icons/security.svg");
 }
 
@@ -847,11 +849,20 @@ menuitem[data-l10n-id="zen-tab-archive-library-clear-matching"] {
 .zen-tab-archive-pending-space-body {
   display: grid;
   grid-template-rows: 1fr;
-  transition: grid-template-rows 0.15s ease-in-out, opacity 0.15s ease-in-out;
+  visibility: visible;
+  transition:
+    grid-template-rows 0.15s ease-in-out,
+    opacity 0.15s ease-in-out,
+    visibility 0s linear 0s;
 
   .zen-tab-archive-pending-space-group.collapsed & {
     grid-template-rows: 0fr;
     opacity: 0;
+    visibility: hidden;
+    transition:
+      grid-template-rows 0.15s ease-in-out,
+      opacity 0.15s ease-in-out,
+      visibility 0s linear 0.15s;
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -975,8 +986,8 @@ menuitem[data-l10n-id="zen-tab-archive-library-clear-matching"] {
   gap: 2px;
   flex: none;
 
-  .zen-tab-archive-pending-row:is(:hover, [menu-open="true"]) &,
-  .zen-tab-archive-pending-row:has(.zen-tab-archive-pending-icon-btn:focus-visible) & {
+  .zen-tab-archive-pending-row:is(:hover, :focus-visible, [menu-open="true"]) &,
+  &:focus-within {
     display: flex;
   }
 }

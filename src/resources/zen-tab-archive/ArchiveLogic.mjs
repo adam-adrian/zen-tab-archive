@@ -406,7 +406,10 @@ export function normalizeExclusionUrl(raw, { stripHash = false } = {}) {
     }
   }
   let inferredScheme = false;
-  if (!/^[a-z][a-z0-9+.-]*:/i.test(cleaned)) {
+  const looksLikeHostPort = /^(?:localhost|(?:[a-z0-9-]+\.)+[a-z]{2,}):\d+(?:[/?#]|$)/i.test(
+    cleaned
+  );
+  if (looksLikeHostPort || !/^[a-z][a-z0-9+.-]*:/i.test(cleaned)) {
     cleaned = `https://${cleaned}`;
     inferredScheme = true;
   }
@@ -458,7 +461,11 @@ export function parseUrlExclusionList(raw) {
   const tokens = rawItems.flatMap(item =>
     item
       .split(/[\r\n\s]+/)
-      .flatMap(part => part.split(/,+(?=https?:\/\/)/i))
+      .flatMap(part =>
+        part.split(
+          /,+(?=https?:\/\/|(?:[a-z0-9-]+\.)+[a-z]{2,}[:/?#*]|localhost[:/?#*])/i
+        )
+      )
       .map(part => part.replace(/^,+|,+$/g, ""))
   );
   const result = [];

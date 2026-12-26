@@ -62,6 +62,13 @@ const XUL_NS = "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul";
 const HTML_NS = "http://www.w3.org/1999/xhtml";
 
 const isPrivate = lazy.PrivateBrowsingUtils.isWindowPrivate(window);
+const isUnsupportedWindow =
+  isPrivate ||
+  !!window.gZenVerticalTabsManager?.hidesTabsToolbar ||
+  !!window.gZenLittleWindow ||
+  document.documentElement.hasAttribute("popup-window") ||
+  document.documentElement.hasAttribute("zen-little-window") ||
+  !window.toolbar?.visible;
 
 // Fallback activity timestamps for tabs whose tab.lastAccessed is 0/unset or just restored.
 const fallbackAccessTime = new WeakMap();
@@ -73,6 +80,8 @@ let nextSplitGroupKey = 0;
 let pendingDescriptors = [];
 let pendingRefreshTimer = null;
 let pendingPanelController = null;
+let toastContainerObserver = null;
+let librarySectionClassPromise = null;
 
 const windowCleanups = [];
 let tornDown = false;
@@ -290,17 +299,42 @@ async function toast(messageId, { button, extraButtons, ...options } = {}) {
       };
     }
     const shown = manager?.showToast(messageId, options);
-    const toastEl = document.querySelector(
-      `#zen-toast-container .zen-toast:has(label[data-l10n-id="${messageId}"])`
-    );
-    const action = toastEl?.querySelector(":scope > :is(button, toolbarbutton)");
+    const toastContainer = document.getElementById("zen-toast-container");
+    const toastEl = toastContainer
+      ? [...toastContainer.children].find(
+          child =>
+            child._messageId === messageId ||
+            child.querySelector(`label[data-l10n-id="${CSS.escape(messageId)}"]`)
+        )
+      : null;
     if (toastEl) {
+      toastEl.setAttribute("data-zen-tab-archive-toast", "true");
+      toastContainer?.setAttribute("data-zen-tab-archive-toast", "true");
+      if (toastContainer && !toastContainerObserver) {
+        const syncToastContainer = () => {
+          if (!toastContainer.querySelector('.zen-toast[data-zen-tab-archive-toast="true"]')) {
+            toastContainer.removeAttribute("data-zen-tab-archive-toast");
+            toastContainerObserver?.disconnect();
+            toastContainerObserver = null;
+          }
+        };
+        toastContainerObserver = new MutationObserver(syncToastContainer);
+        toastContainerObserver.observe(toastContainer, { childList: true });
+        onCleanup(() => {
+          toastContainerObserver?.disconnect();
+          toastContainerObserver = null;
+          toastContainer.removeAttribute("data-zen-tab-archive-toast");
+        });
+      }
       for (const stale of toastEl.querySelectorAll(
         ':scope > :is(button, toolbarbutton)[data-zen-tab-archive-extra="true"]'
       )) {
         stale.remove();
       }
     }
+    const action = toastEl?.querySelector(
+      ':scope > :is(button, toolbarbutton):not([data-zen-tab-archive-extra="true"])'
+    );
     if (action && button) {
       const label = button.labelId ?? "zen-tab-archive-toast-undo";
       document.l10n.setAttributes(action, label, button.l10nArgs);
@@ -676,6 +710,8 @@ function describeTab(tab, now, { thresholdMs = 0, getThresholdMs = null, skipAud
     typeof getThresholdMs === "function" ? getThresholdMs({ workspaceId }) : thresholdMs;
   const disabledForTab = typeof getThresholdMs === "function" && effectiveThreshold === null;
 
+  const hasDueFilter = effectiveThreshold > 0 || typeof getThresholdMs === "function";
+
   const cheaplyExcluded =
     isPrivate ||
     disabledForTab ||
@@ -692,7 +728,7 @@ function describeTab(tab, now, { thresholdMs = 0, getThresholdMs = null, skipAud
     undiscardable ||
     zenModeActive ||
     excluded ||
-    (snoozedUntil > 0 && now < snoozedUntil) ||
+    (hasDueFilter && snoozedUntil > 0 && now < snoozedUntil) ||
     (skipAudible && (soundPlaying || pictureInPicture)) ||
     (effectiveThreshold > 0 && now - lastAccessed < effectiveThreshold);
 
@@ -1321,7 +1357,7 @@ function refreshPendingBucket({
     return [];
   }
 
-  if (notifyNew) {
+  if (notifyNew && !pendingPanelController?.isOpen()) {
     const newlyPending = [];
     for (const desc of pendingDescriptors) {
       if (!notifiedPendingTabs.has(desc.tab)) {
@@ -1375,16 +1411,20 @@ async function scanAndArchive({
     refreshPendingBucket({ notifyNew: showToast, candidates });
     return [];
   }
-  if (pendingDescriptors.length) {
+  if (!TabArchive.shouldAskBeforeArchive() && pendingDescriptors.length) {
     clearPendingBucketUI();
   }
   if (!candidates.length) {
     return [];
   }
-  return archiveTabs(
+  const archived = await archiveTabs(
     candidates.map(desc => desc.tab),
     { reason: "auto", showToast, skipAudible, excludedDomains, excludedUrls }
   );
+  if (TabArchive.shouldAskBeforeArchive()) {
+    refreshPendingBucket({ notifyNew: false });
+  }
+  return archived;
 }
 
 function getTabAutoArchiveRemainingMs(tab) {
@@ -1411,26 +1451,73 @@ function getTabAutoArchiveRemainingMs(tab) {
 
 async function archiveAllUnpinnedInSpace(workspaceId) {
   const skipAudible = TabArchive.shouldSkipAudible();
+  const excludedDomains = TabArchive.getExcludedDomains();
+  const excludedUrls = TabArchive.getExcludedUrls();
   const now = Date.now();
   const spaceTabs = allWindowTabs().filter(tab => {
     const wsId = tab.getAttribute("zen-workspace-id") || window.gZenWorkspaces?.activeWorkspace || "";
     return wsId === workspaceId;
   });
-  const eligible = filterValidAutoSplitGroups(spaceTabs, skipAudible, { rejectBlank: true, now });
+  const eligible = filterValidAutoSplitGroups(spaceTabs, skipAudible, {
+    rejectBlank: true,
+    excludedDomains,
+    excludedUrls,
+    now,
+  });
   if (!eligible.length) {
     toast("zen-tab-archive-toast-none-unpinned", { timeout: 3000 });
     return [];
   }
-  return archiveTabs(eligible, { reason: "manual", showToast: true, skipAudible });
+  return archiveTabs(eligible, {
+    reason: "manual",
+    showToast: true,
+    skipAudible,
+    excludedDomains,
+    excludedUrls,
+  });
+}
+
+async function ensureZenLibraryReady() {
+  let Library = customElements.get("zen-library");
+  if (!Library) {
+    try {
+      ({ ZenLibrary: Library } = ChromeUtils.importESModule(
+        "moz-src:///zen/library/ZenLibrary.mjs",
+        { global: "current" }
+      ));
+    } catch {
+      try {
+        ({ ZenLibrary: Library } = await import("moz-src:///zen/library/ZenLibrary.mjs"));
+      } catch {
+        return null;
+      }
+    }
+  }
+  if (!Library?.toggle || Library.isAvailable === false) {
+    return null;
+  }
+  await customElements.whenDefined("zen-library");
+  if (tornDown) {
+    return null;
+  }
+  const library = Library.getInstance?.() || document.querySelector("zen-library");
+  if (!library || tornDown) {
+    return null;
+  }
+  await registerZenLibrarySection(library);
+  if (!library.zenLibrarySections?.[SECTION_ID]) {
+    return null;
+  }
+  return { Library, library };
 }
 
 async function openArchivedForSpace(workspaceId) {
-  const Library = customElements.get("zen-library");
-  const library = document.querySelector("zen-library");
-  if (!Library?.toggle || Library.isAvailable === false || !library?.zenLibrarySections?.[SECTION_ID]) {
-    showArchivedTabs();
+  const ready = await ensureZenLibraryReady();
+  if (!ready) {
+    await showArchivedTabs();
     return;
   }
+  const { Library, library } = ready;
   setPendingSpaceFilter(workspaceId || null);
   if (!Library.isLibraryOpen || library.activeTab !== SECTION_ID) {
     Library.toggle(SECTION_ID);
@@ -1653,12 +1740,11 @@ async function reopenLastArchivedTab() {
   });
 }
 
-function showArchivedTabs() {
+async function showArchivedTabs() {
   setPendingSpaceFilter(null);
-  const Library = customElements.get("zen-library");
-  const library = document.querySelector("zen-library");
-  if (Library?.toggle && Library.isAvailable !== false && library?.zenLibrarySections?.[SECTION_ID]) {
-    Library.toggle(SECTION_ID);
+  const ready = await ensureZenLibraryReady();
+  if (ready) {
+    ready.Library.toggle(SECTION_ID);
     return;
   }
   const menu = document.getElementById("zen-tab-archive-history-menu");
@@ -2292,7 +2378,7 @@ function setupWorkspaceContextMenu() {
 
 // --- Zen Library Section -----------------------------------------------------
 
-async function setupLibrarySection() {
+async function loadZenLibrarySectionClass() {
   let html, repeat, ZenLibrarySearchSection;
   try {
     ({ html, repeat } = await import("chrome://global/content/vendor/lit.all.mjs"));
@@ -2301,7 +2387,7 @@ async function setupLibrarySection() {
     ));
   } catch (e) {
     console.warn("Zen Tab Archive: this Zen build has no Library to extend", e);
-    return;
+    return null;
   }
 
   const groupKeyOf = ts => {
@@ -2388,7 +2474,16 @@ async function setupLibrarySection() {
       return items;
     }
 
-    #observer = { observe: () => this.requestUpdate() };
+    #observer = {
+      observe: () => {
+        if (
+          this.library?.activeTab === SECTION_ID &&
+          customElements.get("zen-library")?.isLibraryOpen
+        ) {
+          this.requestUpdate();
+        }
+      },
+    };
     #ticker = null;
     #menu = null;
     #menuEntry = null;
@@ -2977,69 +3072,88 @@ async function setupLibrarySection() {
   }
 
   if (tornDown) {
-    return;
+    return null;
   }
   if (!customElements.get("zen-tab-archive-library-section")) {
     customElements.define("zen-tab-archive-library-section", ZenTabArchiveLibrarySection);
   }
-  const SectionClass =
-    customElements.get("zen-tab-archive-library-section") || ZenTabArchiveLibrarySection;
+  return customElements.get("zen-tab-archive-library-section") || ZenTabArchiveLibrarySection;
+}
 
-  const removeSection = () => {
-    const library = document.querySelector("zen-library");
-    if (!library?.zenLibrarySections?.[SECTION_ID]) {
-      return;
-    }
-    const next = { ...library.zenLibrarySections };
-    delete next[SECTION_ID];
-    library.zenLibrarySections = next;
-    if (library.activeTab === SECTION_ID) {
-      library.activeTab = Object.keys(next)[0] || "history";
-    }
-    library.requestUpdate?.();
-  };
+function removeZenLibrarySection() {
+  const library = document.querySelector("zen-library");
+  if (!library?.zenLibrarySections?.[SECTION_ID]) {
+    return;
+  }
+  const next = { ...library.zenLibrarySections };
+  delete next[SECTION_ID];
+  library.zenLibrarySections = next;
+  if (library.activeTab === SECTION_ID) {
+    library.activeTab = Object.keys(next)[0] || "history";
+  }
+  library.requestUpdate?.();
+}
 
-  const addSection = library => {
-    if (tornDown || !library.zenLibrarySections || library.zenLibrarySections[SECTION_ID]) {
-      return;
+async function registerZenLibrarySection(library) {
+  if (tornDown || !library?.zenLibrarySections) {
+    return false;
+  }
+  if (library.zenLibrarySections[SECTION_ID]) {
+    return true;
+  }
+  if (!librarySectionClassPromise) {
+    librarySectionClassPromise = loadZenLibrarySectionClass();
+  }
+  const SectionClass = await librarySectionClassPromise;
+  if (!SectionClass || tornDown || !library.isConnected || !library.zenLibrarySections) {
+    return false;
+  }
+  if (library.zenLibrarySections[SECTION_ID]) {
+    return true;
+  }
+  const sections = {};
+  for (const [id, Section] of Object.entries(library.zenLibrarySections)) {
+    if (id === "history") {
+      sections[SECTION_ID] = SectionClass;
     }
-    const sections = {};
-    for (const [id, Section] of Object.entries(library.zenLibrarySections)) {
-      if (id === "history") {
-        sections[SECTION_ID] = SectionClass;
-      }
-      sections[id] = Section;
-    }
-    sections[SECTION_ID] ??= SectionClass;
-    library.zenLibrarySections = sections;
+    sections[id] = Section;
+  }
+  sections[SECTION_ID] ??= SectionClass;
+  library.zenLibrarySections = sections;
 
-    const lastTab = Services.prefs.getStringPref("zen.library.last-tab", "");
-    const hidden = Services.prefs.getStringPref("zen.library.hidden-tabs", "").split(",");
-    if (
-      !hidden.includes(SECTION_ID) &&
-      (lastTab === SECTION_ID ||
-        (lastTab === "history" && Services.prefs.getBoolPref(PREF + "library-active", false)))
-    ) {
-      library.activeTab = SECTION_ID;
-    }
-    library.requestUpdate();
-  };
+  const lastTab = Services.prefs.getStringPref("zen.library.last-tab", "");
+  const hidden = Services.prefs.getStringPref("zen.library.hidden-tabs", "").split(",");
+  if (
+    !hidden.includes(SECTION_ID) &&
+    (lastTab === SECTION_ID ||
+      (lastTab === "history" && Services.prefs.getBoolPref(PREF + "library-active", false)))
+  ) {
+    library.activeTab = SECTION_ID;
+  }
+  library.requestUpdate();
+  return true;
+}
+
+async function setupLibrarySection() {
+  onCleanup(() => {
+    librarySectionClassPromise = null;
+    removeZenLibrarySection();
+  });
 
   await customElements.whenDefined("zen-library");
   if (tornDown) {
     return;
   }
-  onCleanup(removeSection);
   const library = document.querySelector("zen-library");
   if (library) {
-    addSection(library);
+    await registerZenLibrarySection(library);
     return;
   }
   const observer = new MutationObserver(() => {
     const found = document.querySelector("zen-library");
     if (found) {
       observer.disconnect();
-      addSection(found);
+      registerZenLibrarySection(found).catch(console.error);
     }
   });
   observer.observe(document.documentElement, { childList: true, subtree: true });
@@ -3077,8 +3191,6 @@ function setupPendingReviewPanel() {
   let scopeMode = "space"; // "space" | "all"
   let scopeWorkspaceId = "";
   let currentAnchor = null;
-  let suppressReopenAnchor = null;
-  let suppressReopenTimer = null;
   let delayTargets = [];
   let rowMenuItem = null;
   let rowMenuRow = null;
@@ -3216,6 +3328,7 @@ function setupPendingReviewPanel() {
       type: "arrow",
       flip: "slide",
       noautofocus: "true",
+      norolluponanchor: "true",
     },
     [container]
   );
@@ -3248,7 +3361,7 @@ function setupPendingReviewPanel() {
         type: "radio",
         name: "zen-tab-archive-pending-sort",
         "data-sort-mode": mode,
-        "data-l10n-id": `zen-tab-archive-pending-sort-${mode}`,
+        "data-l10n-id": `zen-tab-archive-pending-sort-item-${mode}`,
         checked: mode === sortMode,
       })
     )
@@ -3263,6 +3376,7 @@ function setupPendingReviewPanel() {
     el("menuitem", {
       "data-action": "keep",
       "data-l10n-id": "zen-tab-archive-pending-row-keep",
+      "data-l10n-args": JSON.stringify({ tabCount: 1 }),
     }),
     el(
       "menu",
@@ -3280,14 +3394,15 @@ function setupPendingReviewPanel() {
     el("menuitem", {
       "data-action": "exclude-tab",
       "data-l10n-id": "zen-tab-archive-pending-row-exclude-tab",
+      "data-l10n-args": JSON.stringify({ tabCount: 1 }),
     }),
     el("menuitem", {
       "data-action": "exclude-url",
-      "data-l10n-id": "zen-tab-archive-exclude-url",
+      "data-l10n-id": "zen-tab-archive-pending-row-exclude-url",
     }),
     el("menuitem", {
       "data-action": "exclude-domain",
-      "data-l10n-id": "zen-tab-archive-exclude-domain",
+      "data-l10n-id": "zen-tab-archive-pending-row-exclude-domain",
       "data-l10n-args": JSON.stringify({ domain: "" }),
     }),
   ]);
@@ -3349,6 +3464,26 @@ function setupPendingReviewPanel() {
 
   delayMenu.addEventListener("command", handleDelayCommand);
 
+  const pinPendingTab = tab => {
+    if (!tab?.isConnected || tab.pinned) {
+      return;
+    }
+    const workspaces = window.gZenWorkspaces;
+    const activeWs = workspaces?.activeWorkspace || "";
+    const origWs = tab.getAttribute("zen-workspace-id") || "";
+    gBrowser.pinTab(tab);
+    if (origWs && activeWs && origWs !== activeWs && workspaces?.moveTabToWorkspace) {
+      const prevLastSelected = workspaces.lastSelectedWorkspaceTabs?.[origWs];
+      workspaces.moveTabToWorkspace(tab, origWs);
+      if (prevLastSelected === tab && workspaces.lastSelectedWorkspaceTabs) {
+        workspaces.lastSelectedWorkspaceTabs[origWs] = tab;
+      }
+      workspaces.workspaceElement?.(activeWs)?.checkPinsExistence?.();
+      workspaces.workspaceElement?.(origWs)?.checkPinsExistence?.();
+    }
+    schedulePendingBucketRefresh(50);
+  };
+
   rowMenu.addEventListener("command", event => {
     if (!rowMenuItem) {
       return;
@@ -3366,9 +3501,8 @@ function setupPendingReviewPanel() {
         keepTabsOpen(tabs);
         break;
       case "pin":
-        if (tabs.length === 1 && tabs[0]?.isConnected && !tabs[0].pinned) {
-          gBrowser.pinTab(tabs[0]);
-          schedulePendingBucketRefresh(50);
+        if (tabs.length === 1) {
+          pinPendingTab(tabs[0]);
         }
         break;
       case "exclude-tab":
@@ -3511,22 +3645,11 @@ function setupPendingReviewPanel() {
     refreshPendingBucket({ notifyNew: false });
   });
 
-  const clearSuppressReopen = () => {
-    suppressReopenAnchor = null;
-    if (suppressReopenTimer) {
-      clearTimeout(suppressReopenTimer);
-      suppressReopenTimer = null;
-    }
-  };
-
-  let closingProgrammatically = false;
-
   panel.addEventListener("popuphidden", event => {
     if (event.target !== panel) {
       return;
     }
     const prevAnchor = currentAnchor;
-    const stillHovered = !!prevAnchor?.matches?.(":hover");
     const separatorHovered = !!prevAnchor?.closest?.(".pinned-tabs-container-separator")?.matches?.(":hover");
     prevAnchor?.removeAttribute("open");
     if (!separatorHovered) {
@@ -3536,19 +3659,6 @@ function setupPendingReviewPanel() {
     selectedTabs.clear();
     panelUnseenTabs.clear();
     lastSelectedIndex = -1;
-    if (!closingProgrammatically && stillHovered) {
-      clearSuppressReopen();
-      suppressReopenAnchor = prevAnchor;
-      window.addEventListener(
-        "mouseup",
-        () => {
-          setTimeout(clearSuppressReopen, 0);
-        },
-        { once: true, capture: true }
-      );
-      suppressReopenTimer = setTimeout(clearSuppressReopen, 1500);
-    }
-    closingProgrammatically = false;
   });
 
   const makeIconBtn = (icon, l10nId, onClick) => {
@@ -3573,7 +3683,18 @@ function setupPendingReviewPanel() {
     rowMenuRow = row;
     rowMenuItem = item;
     row.setAttribute("menu-open", "true");
-    const isSingle = item.descriptors.length === 1;
+    const tabCount = item.descriptors.length;
+    const isSingle = tabCount === 1;
+    const keepItem = rowMenu.querySelector('[data-action="keep"]');
+    if (keepItem) {
+      document.l10n.setAttributes(keepItem, "zen-tab-archive-pending-row-keep", { tabCount });
+    }
+    const excludeTabItem = rowMenu.querySelector('[data-action="exclude-tab"]');
+    if (excludeTabItem) {
+      document.l10n.setAttributes(excludeTabItem, "zen-tab-archive-pending-row-exclude-tab", {
+        tabCount,
+      });
+    }
     const pinItem = rowMenu.querySelector('[data-action="pin"]');
     if (pinItem) {
       pinItem.hidden = !isSingle;
@@ -3590,7 +3711,7 @@ function setupPendingReviewPanel() {
       if (domainItem) {
         domainItem.hidden = !domainState.domain || domainState.matched;
         if (!domainItem.hidden) {
-          document.l10n.setAttributes(domainItem, "zen-tab-archive-exclude-domain", {
+          document.l10n.setAttributes(domainItem, "zen-tab-archive-pending-row-exclude-domain", {
             domain: domainState.domain,
           });
         }
@@ -3818,10 +3939,7 @@ function setupPendingReviewPanel() {
       if (!isSplit) {
         actions.push(
           makeIconBtn("pin", "zen-tab-archive-pending-row-pin-tooltip", () => {
-            if (lead.tab?.isConnected && !lead.tab.pinned) {
-              gBrowser.pinTab(lead.tab);
-              schedulePendingBucketRefresh(50);
-            }
+            pinPendingTab(lead.tab);
           })
         );
       }
@@ -3847,6 +3965,7 @@ function setupPendingReviewPanel() {
         "html:div",
         {
           class: `zen-tab-archive-pending-row${isSelected ? " selected" : ""}${isUnseen ? " unseen" : ""}`,
+          "data-item-key": item.key,
           tabindex: "0",
         },
         [
@@ -3946,6 +4065,7 @@ function setupPendingReviewPanel() {
           section.items.map(item => buildRow(item, flatIndex++))
         );
         const bodyEl = el("html:div", { class: "zen-tab-archive-pending-space-body" }, [bodyInner]);
+        bodyEl.inert = isCollapsed;
         const groupEl = el(
           "html:div",
           {
@@ -3960,6 +4080,7 @@ function setupPendingReviewPanel() {
           } else {
             collapsedSpaces.delete(wsKey);
           }
+          bodyEl.inert = nextCollapsed;
           groupEl.classList.toggle("collapsed", nextCollapsed);
           headerBtn.setAttribute("aria-expanded", String(!nextCollapsed));
         });
@@ -3971,7 +4092,32 @@ function setupPendingReviewPanel() {
       }
     }
 
+    const activeEl = document.activeElement;
+    const focusedRow = activeEl && listEl.contains(activeEl)
+      ? activeEl.closest(".zen-tab-archive-pending-row")
+      : null;
+    const focusKey = focusedRow?.dataset.itemKey || null;
+    const focusWasCheck = !!activeEl?.matches?.(".zen-tab-archive-pending-check");
+
     listEl.replaceChildren(...listNodes);
+
+    if (focusKey) {
+      const nextRow = listEl.querySelector(
+        `.zen-tab-archive-pending-row[data-item-key="${CSS.escape(focusKey)}"]`
+      );
+      const focusTarget = focusWasCheck
+        ? nextRow?.querySelector(".zen-tab-archive-pending-check") || nextRow
+        : nextRow;
+      focusTarget?.focus?.({ preventScroll: true });
+    }
+  }
+
+  function isVisibleAnchor(node) {
+    if (!node?.isConnected || node.hidden || node.closest?.("zen-workspace:not([active])")) {
+      return false;
+    }
+    const rect = node.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
   }
 
   function findActiveSeparatorButton() {
@@ -3980,12 +4126,27 @@ function setupPendingReviewPanel() {
       const btn = document.querySelector(
         `.zen-workspace-pinned-tabs-section[zen-workspace-id="${CSS.escape(activeWs)}"] .zen-tab-archive-pending-button:not([hidden])`
       );
-      if (btn) {
+      if (isVisibleAnchor(btn)) {
         return { btn, wsId: activeWs };
       }
     }
-    const anyBtn = document.querySelector(".zen-tab-archive-pending-button:not([hidden])");
-    return anyBtn ? { btn: anyBtn, wsId: anyBtn.dataset.workspaceId || "" } : null;
+    return null;
+  }
+
+  function findFallbackAnchor() {
+    const activeWs = window.gZenWorkspaces?.activeWorkspace || "";
+    const candidates = [
+      activeWs
+        ? document.querySelector(
+            `zen-workspace[id="${CSS.escape(activeWs)}"] .zen-current-workspace-indicator`
+          )
+        : null,
+      document.querySelector("zen-workspace[active] .zen-current-workspace-indicator:not([hidden])"),
+      document.getElementById("zen-workspaces-button"),
+      document.getElementById("navigator-toolbox"),
+      document.documentElement,
+    ];
+    return candidates.find(isVisibleAnchor) || document.documentElement;
   }
 
   function open(anchor, workspaceId, { preferAll = false } = {}) {
@@ -3993,6 +4154,7 @@ function setupPendingReviewPanel() {
     if (!pendingDescriptors.length) {
       return;
     }
+    sortMode = readSortPref();
     window.gZenUIManager?.hideToast?.("zen-tab-archive-toast-pending");
     scopeWorkspaceId = workspaceId || window.gZenWorkspaces?.activeWorkspace || "";
     const countsBySpace = countPendingByWorkspace(pendingDescriptors);
@@ -4005,26 +4167,20 @@ function setupPendingReviewPanel() {
     renderPanel();
 
     currentAnchor?.removeAttribute("open");
-    currentAnchor = anchor?.isConnected ? anchor : null;
+    currentAnchor = isVisibleAnchor(anchor) ? anchor : null;
     currentAnchor?.setAttribute("open", "true");
 
-    const target =
-      currentAnchor ||
-      document.getElementById("navigator-toolbox") ||
-      document.documentElement;
+    const target = currentAnchor || findFallbackAnchor();
     panel.openPopup(target, "after_start", 0, 4, false, false);
   }
 
   pendingPanelController = {
+    isOpen() {
+      return panel.state === "open" || panel.state === "showing";
+    },
     toggle(anchor, workspaceId) {
-      if (suppressReopenAnchor && suppressReopenAnchor === anchor) {
-        clearSuppressReopen();
-        return;
-      }
-      clearSuppressReopen();
       if (panel.state === "open" || panel.state === "showing") {
         const sameAnchor = currentAnchor === anchor;
-        closingProgrammatically = true;
         panel.hidePopup();
         if (sameAnchor) {
           return;
@@ -4033,7 +4189,6 @@ function setupPendingReviewPanel() {
       open(anchor, workspaceId);
     },
     openFromToast() {
-      clearSuppressReopen();
       const activeWs = window.gZenWorkspaces?.activeWorkspace || "";
       const found = findActiveSeparatorButton();
       const activeHasPending = pendingDescriptors.some(d => d.workspaceId === activeWs);
@@ -4048,16 +4203,13 @@ function setupPendingReviewPanel() {
       }
     },
     close() {
-      clearSuppressReopen();
       if (panel.state === "open" || panel.state === "showing") {
-        closingProgrammatically = true;
         panel.hidePopup();
       }
     },
   };
 
   onCleanup(() => {
-    clearSuppressReopen();
     if (pendingRefreshTimer) {
       clearTimeout(pendingRefreshTimer);
       pendingRefreshTimer = null;
@@ -4075,12 +4227,29 @@ function setupPendingReviewPanel() {
 }
 
 function trackTabActivity() {
+  const PENDING_RELEVANT_ATTRS = new Set([
+    "soundplaying",
+    "pictureinpicture",
+    "zen-workspace-id",
+    "zen-essential",
+    "zen-live-folder-item-id",
+    "zen-glance-tab",
+    "glance-id",
+  ]);
+
   const touch = event => {
     const tab = event.target;
     if (tab?.localName === "tab") {
-      fallbackAccessTime.set(tab, Date.now());
-      if (getTabSnoozedUntil(tab) > 0) {
-        setTabSnoozedUntil(tab, 0);
+      const now = Date.now();
+      fallbackAccessTime.set(tab, now);
+      const snoozed = getTabSnoozedUntil(tab);
+      if (snoozed > 0) {
+        const wsId =
+          tab.getAttribute("zen-workspace-id") || window.gZenWorkspaces?.activeWorkspace || "";
+        const threshold = TabArchive.getEffectiveThresholdMs(wsId);
+        if (threshold === null || snoozed <= now + threshold) {
+          setTabSnoozedUntil(tab, 0);
+        }
       }
       notifiedPendingTabs.delete(tab);
       seenPendingTabs.delete(tab);
@@ -4099,16 +4268,46 @@ function trackTabActivity() {
       }
     }
   };
+  const onPendingStructureChange = () => {
+    if (TabArchive.shouldAskBeforeArchive()) {
+      schedulePendingBucketRefresh();
+    }
+  };
+  const onTabAttrModified = event => {
+    if (!TabArchive.shouldAskBeforeArchive()) {
+      return;
+    }
+    const changed = event.detail?.changed;
+    if (Array.isArray(changed) && changed.some(attr => PENDING_RELEVANT_ATTRS.has(attr))) {
+      schedulePendingBucketRefresh();
+    }
+  };
   const tc = gBrowser.tabContainer;
   tc?.addEventListener("TabSelect", touch);
   tc?.addEventListener("TabClose", onTabStateChange);
   tc?.addEventListener("TabPinned", onTabStateChange);
   tc?.addEventListener("TabUnpinned", onTabStateChange);
+  tc?.addEventListener("TabMove", onPendingStructureChange);
+  tc?.addEventListener("TabGrouped", onPendingStructureChange);
+  tc?.addEventListener("TabUngrouped", onPendingStructureChange);
+  tc?.addEventListener("TabAttrModified", onTabAttrModified);
+  window.addEventListener("TabAddedToEssentials", onPendingStructureChange);
+  window.addEventListener("TabRemovedFromEssentials", onPendingStructureChange);
+  window.addEventListener("ZenViewSplitter:SplitViewActivated", onPendingStructureChange);
+  window.addEventListener("ZenViewSplitter:SplitViewDeactivated", onPendingStructureChange);
   onCleanup(() => {
     tc?.removeEventListener("TabSelect", touch);
     tc?.removeEventListener("TabClose", onTabStateChange);
     tc?.removeEventListener("TabPinned", onTabStateChange);
     tc?.removeEventListener("TabUnpinned", onTabStateChange);
+    tc?.removeEventListener("TabMove", onPendingStructureChange);
+    tc?.removeEventListener("TabGrouped", onPendingStructureChange);
+    tc?.removeEventListener("TabUngrouped", onPendingStructureChange);
+    tc?.removeEventListener("TabAttrModified", onTabAttrModified);
+    window.removeEventListener("TabAddedToEssentials", onPendingStructureChange);
+    window.removeEventListener("TabRemovedFromEssentials", onPendingStructureChange);
+    window.removeEventListener("ZenViewSplitter:SplitViewActivated", onPendingStructureChange);
+    window.removeEventListener("ZenViewSplitter:SplitViewDeactivated", onPendingStructureChange);
   });
 }
 
@@ -4258,7 +4457,7 @@ async function init() {
   }
 }
 
-if (!isPrivate) {
+if (!isUnsupportedWindow) {
   // Tear down any previous instance in this window first so toggling/reloading
   // the mod in Sine never leaves duplicate menus, listeners, or wrappers behind.
   try {

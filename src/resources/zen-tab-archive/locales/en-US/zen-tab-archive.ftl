@@ -180,12 +180,16 @@ zen-tab-archive-pending-panel-title = Pending Review
 zen-tab-archive-pending-sort-tooltip =
     .title = Sort pending tabs
 zen-tab-archive-pending-sort-oldest = Longest inactive
-    .label = Longest inactive
 zen-tab-archive-pending-sort-newest = Most recent
-    .label = Most recent
 zen-tab-archive-pending-sort-domain = Domain (A–Z)
-    .label = Domain (A–Z)
 zen-tab-archive-pending-sort-title = Title (A–Z)
+zen-tab-archive-pending-sort-item-oldest =
+    .label = Longest inactive
+zen-tab-archive-pending-sort-item-newest =
+    .label = Most recent
+zen-tab-archive-pending-sort-item-domain =
+    .label = Domain (A–Z)
+zen-tab-archive-pending-sort-item-title =
     .label = Title (A–Z)
 zen-tab-archive-pending-select-all =
     .title = Select or deselect all listed tabs
@@ -216,13 +220,23 @@ zen-tab-archive-pending-archive-selected = Archive ({ $tabCount })
 zen-tab-archive-pending-row-archive-now =
     .label = Archive Now
 zen-tab-archive-pending-row-keep =
-    .label = Keep Tab Open
+    .label = { $tabCount ->
+        [one] Keep Tab Open
+       *[other] Keep Split Open
+    }
 zen-tab-archive-pending-row-delay =
     .label = Delay Auto-Archive
 zen-tab-archive-pending-row-pin =
     .label = Pin Tab
 zen-tab-archive-pending-row-exclude-tab =
-    .label = Never Auto-Archive This Tab
+    .label = { $tabCount ->
+        [one] Never Auto-Archive This Tab
+       *[other] Never Auto-Archive Split View
+    }
+zen-tab-archive-pending-row-exclude-url =
+    .label = Never Auto-Archive This URL
+zen-tab-archive-pending-row-exclude-domain =
+    .label = Never Auto-Archive Domain ({ $domain })
 zen-tab-archive-pending-row-keep-tooltip =
     .title = Keep tab open (reset timer)
 zen-tab-archive-pending-row-pin-tooltip =

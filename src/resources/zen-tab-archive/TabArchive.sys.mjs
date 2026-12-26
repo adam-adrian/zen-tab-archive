@@ -73,6 +73,7 @@ class TabArchiveStore {
   #startupTimer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
   #startupDone = false;
   #shuttingDown = false;
+  #deactivated = false;
   #sweepPromise = null;
   #urlbarProvider = null;
 
@@ -856,6 +857,7 @@ class TabArchiveStore {
       return;
     }
     const wasEmpty = this.#windows.size === 0;
+    this.#deactivated = false;
     this.#windows.set(window, hooks);
     if (wasEmpty && !this.#shuttingDown) {
       if (!this.#urlbarProvider) {
@@ -868,6 +870,7 @@ class TabArchiveStore {
   unregisterWindow(window, { deactivateIfEmpty = false } = {}) {
     this.#windows.delete(window);
     if (deactivateIfEmpty && this.#windows.size === 0) {
+      this.#deactivated = true;
       this.#sweepTimer.cancel();
       this.#startupTimer.cancel();
       this.#unregisterUrlbarProvider();
@@ -988,7 +991,7 @@ class TabArchiveStore {
 
   #rescheduleTimer() {
     this.#sweepTimer.cancel();
-    if (this.#shuttingDown) {
+    if (this.#shuttingDown || this.#deactivated) {
       return;
     }
     const interval = this.#computeSweepIntervalMs();
@@ -1018,7 +1021,7 @@ class TabArchiveStore {
 
   /**
    * Runs one auto-archive pass across all registered normal windows (or a single workspace).
-   * Returns the total number of tabs archived (or queued in pending bucket when ask-before-archive is on).
+   * Returns the total number of tabs archived (0 when ask-before-archive queues tabs instead).
    *
    * @param {{ force?: boolean, workspaceId?: string|null }} [options]
    */
@@ -1093,6 +1096,9 @@ class TabArchiveStore {
 
   observe(_subject, topic, data) {
     if (topic === "nsPref:changed") {
+      if (this.#deactivated) {
+        return;
+      }
       if (data === PREF_BRANCH + "archive-after") {
         this.#rescheduleTimer();
         // Don't immediately sweep with a stale default when switching to "custom".
@@ -1126,6 +1132,9 @@ class TabArchiveStore {
       return;
     }
     if (topic === "wake_notification") {
+      if (this.#deactivated) {
+        return;
+      }
       if (this.#startupDone) {
         this.#flushDirty().catch(console.error);
         this.prune().catch(console.error);

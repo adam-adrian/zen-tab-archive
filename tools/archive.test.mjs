@@ -1253,10 +1253,12 @@ test("TabArchive registers native @archived Search Mode and UrlbarProvider, rest
     };
 
     try {
+      const sweepTimerIndex = h.timers.length;
       const mod = await import(
         `../src/resources/zen-tab-archive/TabArchive.sys.mjs?urlbar=${Date.now()}-${Math.random()}`
       );
       const { TabArchive } = mod;
+      const sweepTimer = h.timers[sweepTimerIndex];
       const provider = registered.get("ZenTabArchiveUrlbarProvider");
       assert.ok(provider, "Urlbar provider should be registered");
 
@@ -1498,11 +1500,17 @@ test("TabArchive registers native @archived Search Mode and UrlbarProvider, rest
       assert.equal(restoreFailedToasts, 1);
 
       // Toggling the mod off in Sine tears down all windows -> unregisters URL bar provider,
-      // and re-registering a window cleanly restores it without duplicates.
+      // keeps pref/wake observers dormant while deactivated, and re-registering cleanly restores it.
       TabArchive.unregisterWindow(win, { deactivateIfEmpty: true });
       assert.equal(unregistered, 1);
       assert.equal(registered.has("ZenTabArchiveUrlbarProvider"), false);
       assert.equal(MockUrlbarShared.RESULT_SOURCE.ARCHIVED, undefined);
+      assert.equal(sweepTimer.callback, null);
+      h.prefs.set("zen.tab-archive.archive-after", "1h");
+      TabArchive.observe(null, "nsPref:changed", "zen.tab-archive.archive-after");
+      assert.equal(sweepTimer.callback, null);
+      TabArchive.observe(null, "wake_notification", "");
+      assert.equal(sweepTimer.callback, null);
       TabArchive.registerWindow(win, {
         async restoreEntries(entries) {
           return entries;
@@ -1510,6 +1518,7 @@ test("TabArchive registers native @archived Search Mode and UrlbarProvider, rest
       });
       assert.equal(registered.has("ZenTabArchiveUrlbarProvider"), true);
       assert.equal(MockUrlbarShared.RESULT_SOURCE.ARCHIVED, ARCHIVE_RESULT_SOURCE);
+      assert.ok(sweepTimer.callback);
 
       // quit-application-granted unregisters provider and restores UrlbarShared + UrlbarTokenizer
       TabArchive.observe(null, "quit-application-granted", "");
@@ -1762,13 +1771,21 @@ test("URL and per-tab exclusions handle wildcards, hashes, internal commas, spli
 
   const parsedUrls = parseUrlExclusionList(
     "https://www.google.com/maps/@-6.2,106.8,15z, https://docs.google.com/spreadsheets/*\n" +
-      "https://example.com/page,https://example.com/exact#tab2, https://example.com/page"
+      "https://example.com/page,https://example.com/exact#tab2, https://example.com/page\n" +
+      "docs.google.com/spreadsheets/*,github.com/org/repo,localhost:3000/app\n" +
+      "https://example.com/search?tags=foo,bar,baz\n" +
+      "https://example.com/files/a.pdf,b.pdf https://example.com/api?files=report.csv,summary.txt"
   );
   assert.deepEqual(parsedUrls, [
     "https://www.google.com/maps/@-6.2,106.8,15z",
     "https://docs.google.com/spreadsheets/*",
     "https://example.com/page",
     "https://example.com/exact#tab2",
+    "https://github.com/org/repo",
+    "https://localhost:3000/app",
+    "https://example.com/search?tags=foo,bar,baz",
+    "https://example.com/files/a.pdf,b.pdf",
+    "https://example.com/api?files=report.csv,summary.txt",
   ]);
 
   assert.equal(
