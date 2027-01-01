@@ -80,7 +80,7 @@ zen-tab-archive-workspace-custom-prompt = Arsipkan tab inaktif di Ruang ini sete
 zen-tab-archive-workspace-sweep =
     .label = Arsipkan Tab Inaktif di Ruang Ini
 zen-tab-archive-workspace-archive-all =
-    .label = Arsipkan Semua Tab Tak Disematkan di Ruang Ini
+    .label = Arsipkan Semua Tab Non-Sematan di Ruang Ini
 zen-tab-archive-workspace-show =
     .label = Tampilkan Tab Arsip untuk Ruang Ini
 
@@ -120,7 +120,7 @@ zen-tab-archive-row-menu-remove =
 zen-tab-archive-toast-undo =
     .label = Urungkan
 zen-tab-archive-toast-review =
-    .label = Tinjau
+    .label = Review
 zen-tab-archive-toast-delay =
     .label = Tunda 1 jam
 zen-tab-archive-toast-keep =
@@ -155,7 +155,7 @@ zen-tab-archive-toast-cleared = { $tabCount ->
    *[other] { $tabCount } tab arsip dibersihkan
 }
 zen-tab-archive-toast-none-inactive = Tidak ada tab inaktif untuk diarsipkan
-zen-tab-archive-toast-none-unpinned = Tidak ada tab tak disematkan di Ruang ini
+zen-tab-archive-toast-none-unpinned = Tidak ada tab non-sematan di Ruang ini
 zen-tab-archive-toast-invalid-duration = Durasi tidak valid (gunakan mis. 30m, 12h, 2d)
 zen-tab-archive-toast-failed = Gagal menyimpan tab arsip
 zen-tab-archive-toast-restore-failed = Gagal memulihkan tab arsip
@@ -187,23 +187,23 @@ zen-tab-archive-urlbar-action-search = Cari tab arsip
 
 zen-tab-archive-pending-button =
     .title = { $tabCount ->
-        [1] Tinjau 1 tab yang menunggu diarsipkan
-       *[other] Tinjau { $tabCount } tab yang menunggu diarsipkan
+        [1] Review 1 tab yang menunggu diarsipkan
+       *[other] Review { $tabCount } tab yang menunggu diarsipkan
     }
     .aria-label = { $tabCount ->
         [1] 1 tab menunggu diarsipkan
        *[other] { $tabCount } tab menunggu diarsipkan
     }
-zen-tab-archive-pending-button-suffix = akan diarsipkan
-zen-tab-archive-pending-panel-title = Menunggu Tinjauan
+zen-tab-archive-pending-button-suffix = utk diarsipkan
+zen-tab-archive-pending-panel-title = Menunggu Review
 zen-tab-archive-pending-sort-tooltip =
     .title = Urutkan tab tertunda
-zen-tab-archive-pending-sort-oldest = Paling lama inaktif
+zen-tab-archive-pending-sort-oldest = Terlama
 zen-tab-archive-pending-sort-newest = Terbaru
 zen-tab-archive-pending-sort-domain = Domain (A–Z)
 zen-tab-archive-pending-sort-title = Judul (A–Z)
 zen-tab-archive-pending-sort-item-oldest =
-    .label = Paling lama inaktif
+    .label = Terlama
 zen-tab-archive-pending-sort-item-newest =
     .label = Terbaru
 zen-tab-archive-pending-sort-item-domain =
@@ -217,7 +217,7 @@ zen-tab-archive-pending-selected-count = { $count } dipilih
 zen-tab-archive-pending-row-check =
     .title = Pilih tab (Shift+klik untuk rentang)
 zen-tab-archive-pending-row-new =
-    .title = Ditambahkan sejak tinjauan terakhir
+    .title = Ditambahkan sejak review terakhir
 zen-tab-archive-pending-scope-space = Ruang Ini ({ $count })
     .title = Tampilkan tab tertunda di Ruang saat ini
 zen-tab-archive-pending-scope-all = Semua Ruang ({ $count })
