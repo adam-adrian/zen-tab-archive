@@ -43,7 +43,7 @@ const FILE_VERSION = 1;
 const PREF_BRANCH = "zen.tab-archive.";
 const CHANGED_TOPIC = "zen-tab-archive-changed";
 const L10N_SOURCE = "zen-tab-archive";
-const L10N_LOCALES = ["en-US", "id"];
+const L10N_LOCALES = ["en-US", "id", "fr", "es-ES", "ru", "de", "it", "pt-BR"];
 const RESOURCE_URL = new URL("./", import.meta.url).href;
 
 // Check inactive tabs periodically without waking the CPU unnecessarily.
